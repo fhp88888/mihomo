@@ -755,24 +755,26 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			key, domain, proxy.Name(), connectTime, tcpConnectTime.Milliseconds(), ttfb)
 	})
 
+	var live *smartLiveConn
+	if sampled {
+		live = &smartLiveConn{Conn: c, feedback: func(speed float64) {
+			s.routeTable.UpdateSpeed(key, domain, proxy.Name(), speed)
+			log.Debugln("[SmartTrace] live-speed key=%s target=%s proxy=%s speed=%.0fB/s", key, domain, proxy.Name(), speed)
+		}}
+		c = live
+	}
+
 	return callback.NewCloseCallbackConn(c, func() {
+		if live != nil {
+			live.stop()
+		}
 		firstRead := firstReadLatency.Load()
 		readErr := firstReadErr.Load()
 
-		// Collect speed and pkg_loss from tracker
+		// Speed is reported from active transfer windows while the connection
+		// is alive. Do not replay tracker peaks or dilute it with an idle tail.
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if sampled && tracker != nil {
-			info := tracker.Info()
-			maxUpload := info.MaxUploadRate.Load()
-			maxDownload := info.MaxDownloadRate.Load()
-			speed := float64(maxUpload)
-			if maxDownload > maxUpload {
-				speed = float64(maxDownload)
-			}
-			if speed > 0 {
-				s.routeTable.UpdateSpeed(key, domain, proxy.Name(), speed)
-			}
-
 			// Collect pkg_loss from TCP stats.
 			// Always update when TCP stats are available — even 0% loss
 			// drives the EMA back toward 0, preventing stale loss from

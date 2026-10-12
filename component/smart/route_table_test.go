@@ -376,9 +376,9 @@ func TestCalculateScore(t *testing.T) {
 		{latency: 100, speed: 0, failedCount: 0, jitter: 0, expect: 100.0 / (100.0 + 10.0)}, // 100/110
 		{latency: 50, speed: 0, failedCount: 0, jitter: 0, expect: 100.0 / (50.0 + 10.0)},   // max(50,50)=50
 		{latency: 200, speed: 0, failedCount: 0, jitter: 0, expect: 100.0 / (200.0 + 10.0)}, // 100/210
-		// speed contributes log1p(speed / 0.5MBps)
-		{latency: 100, speed: 10485760, failedCount: 0, jitter: 0, expect: 100.0/(100.0+10.0) + math.Log1p(20)},
-		{latency: 0, speed: 1048576, failedCount: 0, jitter: 0, expect: math.Log1p(2)}, // latency=0 → latency term skipped
+		// speed contributes log1p(speed / 1MiBps)
+		{latency: 100, speed: 10485760, failedCount: 0, jitter: 0, expect: 100.0/(100.0+10.0) + math.Log1p(10)},
+		{latency: 0, speed: 1048576, failedCount: 0, jitter: 0, expect: math.Log1p(1)}, // latency=0 → latency term skipped
 		{latency: -10, speed: 0, failedCount: 0, jitter: 0, expect: 0},
 		// failedCount penalty: 0.8^n multiplier
 		{latency: 100, speed: 0, failedCount: 1, jitter: 0, expect: 100.0 / (100.0 + 10.0) * 0.8},
@@ -389,9 +389,9 @@ func TestCalculateScore(t *testing.T) {
 		{latency: 100, speed: 0, failedCount: 0, jitter: 50, expect: 100.0 / (100.0 + 50.0)},   // 100/150
 		{latency: 100, speed: 0, failedCount: 0, jitter: 200, expect: 100.0 / (100.0 + 200.0)}, // 100/300
 		// jitter combined with speed
-		{latency: 100, speed: 1048576, failedCount: 0, jitter: 50, expect: 100.0/(100.0+50.0) + math.Log1p(2)},
+		{latency: 100, speed: 1048576, failedCount: 0, jitter: 50, expect: 100.0/(100.0+50.0) + math.Log1p(1)},
 		// latency=0 with jitter: latency term (and thus jitter) is skipped
-		{latency: 0, speed: 1048576, failedCount: 0, jitter: 50, expect: math.Log1p(2)},
+		{latency: 0, speed: 1048576, failedCount: 0, jitter: 50, expect: math.Log1p(1)},
 	}
 
 	for _, tc := range cases {
@@ -413,7 +413,7 @@ func TestRefreshScoresStoresNonEMA(t *testing.T) {
 	snap := rt.Snapshot("test")
 	got := domainProxies(snap.Rows[0], testDomain)[proxy].Attributes.Score
 	rec := domainProxies(snap.Rows[0], testDomain)[proxy]
-	atom := 100.0/(math.Max(float64(rec.Attributes.Latency), 50.0)+math.Max(rec.Attributes.Jitter, 10.0)) + math.Log1p(rec.Attributes.Speed/1024.0/1024.0/0.5)
+	atom := 100.0/(math.Max(float64(rec.Attributes.Latency), 50.0)+math.Max(rec.Attributes.Jitter, 10.0)) + math.Log1p(rec.Attributes.Speed/1024.0/1024.0)
 	expected := atom // no per-proxy aggregation -> raw unblended score
 	if math.Abs(got-expected) > 0.000001 {
 		t.Fatalf("expected initial score %.6f, got %.6f", expected, got)
@@ -424,7 +424,7 @@ func TestRefreshScoresStoresNonEMA(t *testing.T) {
 	rt.RefreshScores(key, testDomain, []string{proxy})
 	snap = rt.Snapshot("test")
 	rec = domainProxies(snap.Rows[0], testDomain)[proxy]
-	atom = 100.0/(math.Max(float64(rec.Attributes.Latency), 50.0)+math.Max(rec.Attributes.Jitter, 10.0)) + math.Log1p(rec.Attributes.Speed/1024.0/1024.0/0.5)
+	atom = 100.0/(math.Max(float64(rec.Attributes.Latency), 50.0)+math.Max(rec.Attributes.Jitter, 10.0)) + math.Log1p(rec.Attributes.Speed/1024.0/1024.0)
 	expected = atom
 	if math.Abs(rec.Attributes.Score-expected) > 0.000001 {
 		t.Fatalf("expected score from current latency/speed %.6f, got %.6f", expected, rec.Attributes.Score)
@@ -748,7 +748,7 @@ func TestSnapshotIncludesScore(t *testing.T) {
 	snap := rt.Snapshot("test")
 	got := domainProxies(snap.Rows[0], testDomain)[proxy].Attributes.Score
 	rec := domainProxies(snap.Rows[0], testDomain)[proxy]
-	atom := 100.0/(math.Max(float64(rec.Attributes.Latency), 50.0)+math.Max(rec.Attributes.Jitter, 10.0)) + math.Log1p(rec.Attributes.Speed/1024.0/1024.0/0.5)
+	atom := 100.0/(math.Max(float64(rec.Attributes.Latency), 50.0)+math.Max(rec.Attributes.Jitter, 10.0)) + math.Log1p(rec.Attributes.Speed/1024.0/1024.0)
 	expected := atom // no per-proxy aggregation -> raw unblended score
 	if math.Abs(got-expected) > 0.000001 {
 		t.Fatalf("expected snapshot score %.6f, got %.6f", expected, got)

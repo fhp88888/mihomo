@@ -607,9 +607,8 @@ func calculateScore(responseTime int64, speed float64, pkgLoss float64, failedCo
 			math.Max(jitter, 10.0))
 	}
 	if speed > 0 {
-		// 500kb/s is a sensitive threshold to define what is good download speed or not.
-		// so divided by 0.5
-		score += math.Log1p(speed / 1024.0 / 1024.0 / 0.5)
+		// Normalize bytes/s to MiB/s before applying the logarithmic speed term.
+		score += math.Log1p(speed / 1024.0 / 1024.0)
 	}
 	score = score * (1 - math.Pow(pkgLoss, 0.7))
 	if failedCount > 0 {
