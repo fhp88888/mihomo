@@ -72,6 +72,7 @@ func (s *Smart) selectBusinessChallenger(st *businessExplorationState, key, doma
 	})
 	minimum := uint32(explorationURLTestDelay(ordered[0], s.testUrl))
 	tested := []C.Proxy{}
+	untried := []C.Proxy{}
 	for _, p := range ordered {
 		name := p.Name()
 		costOK := uint32(explorationURLTestDelay(p, s.testUrl)) <= 2*minimum
@@ -84,11 +85,14 @@ func (s *Smart) selectBusinessChallenger(st *businessExplorationState, key, doma
 			continue
 		}
 		if !st.tried[name] && !s.routeTable.ProxyHasTTFBSample(key, domain, name) {
-			return p
+			untried = append(untried, p)
 		}
 		if !cold && s.routeTable.ProxyHasTTFBSample(key, domain, name) {
 			tested = append(tested, p)
 		}
+	}
+	if len(untried) > 0 {
+		return s.orderByReliablePrior(st, key, domain, best, untried, true, time.Now())
 	}
 	if !cold {
 		if ranked := s.rankCandidates(key, domain, tested, nil); len(ranked) > 0 {
