@@ -73,6 +73,7 @@ type Smart struct {
 	responseClosed    bool
 	explorationMu     sync.Mutex
 	explorationRoutes map[explorationRouteKey]*businessExplorationState
+	doubtTrials       []time.Time // group-wide business exploration budget
 	priorModel        smartPriorModel
 }
 
