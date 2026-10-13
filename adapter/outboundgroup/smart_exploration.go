@@ -38,6 +38,7 @@ type explorationRouteKey struct{ routeKey, domain string }
 type businessExplorationState struct {
 	calls, coldTrials int
 	tried             map[string]bool
+	doubtTried        map[string]time.Time
 	inflight          map[string]int
 	last              time.Time
 }
@@ -49,6 +50,8 @@ type explorationDecision struct {
 	incumbent, capturedBest, phase string
 	call, trials                   int
 	roll                           bool
+	doubt                          smart.Doubt
+	doubtTrial                     uint64
 }
 
 func explorationURLTestDelay(p C.Proxy, url string) uint16 {
@@ -63,6 +66,14 @@ func explorationURLTestDelay(p C.Proxy, url string) uint16 {
 // are mandatory. Mature rolls may re-evaluate measured nodes once no new
 // candidate remains; cold-start opportunities always use distinct new nodes.
 func (s *Smart) selectBusinessChallenger(st *businessExplorationState, key, domain, best string, ps []C.Proxy, cold bool) C.Proxy {
+	return s.selectBusinessChallengerWithCooldown(st, key, domain, best, ps, cold, false)
+}
+
+func (s *Smart) selectBusinessDoubtChallenger(st *businessExplorationState, key, domain, best string, ps []C.Proxy) C.Proxy {
+	return s.selectBusinessChallengerWithCooldown(st, key, domain, best, ps, false, true)
+}
+
+func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationState, key, domain, best string, ps []C.Proxy, cold, doubt bool) C.Proxy {
 	if len(ps) == 0 {
 		return nil
 	}
@@ -75,6 +86,11 @@ func (s *Smart) selectBusinessChallenger(st *businessExplorationState, key, doma
 	untried := []C.Proxy{}
 	for _, p := range ordered {
 		name := p.Name()
+		if doubt {
+			if _, cooling := st.doubtTried[name]; cooling {
+				continue
+			}
+		}
 		costOK := uint32(explorationURLTestDelay(p, s.testUrl)) <= 2*minimum
 		if name == best || st.inflight[name] > 0 || !p.AliveForTestUrl(s.testUrl) || s.routeTable.ProxyFailedCount(key, domain, name) > 0 {
 			continue
@@ -182,15 +198,49 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 	}
 	var challenger C.Proxy
 	var initial C.Proxy
-	cold := call >= 2 && st.coldTrials < 2 && (capturedBest == "" || best != "")
+	now := time.Now()
+	doubt := s.routeTable.CurrentDoubt(key, domain, now)
+	// One trial per route, at most four triggered trials per group per 30s.
+	kept := s.doubtTrials[:0]
+	for _, at := range s.doubtTrials {
+		if now.Sub(at) < 30*time.Second {
+			kept = append(kept, at)
+		}
+	}
+	s.doubtTrials = kept
+	var doubtTrial uint64
+	if best != "" && doubt.Active() && len(s.doubtTrials) < 4 {
+		if st.doubtTried == nil {
+			st.doubtTried = map[string]time.Time{}
+		}
+		for name, at := range st.doubtTried {
+			if now.Sub(at) >= 30*time.Second {
+				delete(st.doubtTried, name)
+			}
+		}
+		p := s.selectBusinessDoubtChallenger(st, key, domain, best, healthy)
+		if p != nil {
+			doubtTrial = s.routeTable.ClaimDoubtTrial(key, domain, best, now)
+		}
+		if doubtTrial != 0 {
+			challenger = p
+			st.doubtTried[p.Name()] = now
+			s.doubtTrials = append(s.doubtTrials, now)
+		}
+	}
+	cold := challenger == nil && call >= 2 && st.coldTrials < 2 && (capturedBest == "" || best != "")
 	if cold {
 		challenger = s.selectBusinessChallenger(st, key, domain, best, healthy, true)
 	}
 	phase := "normal"
 	roll := false
 	if challenger != nil {
-		phase = "cold"
-		st.coldTrials++
+		if cold {
+			phase = "cold"
+			st.coldTrials++
+		} else {
+			phase = "doubt"
+		}
 	} else if best != "" {
 		// Keep Beta's coverage- and demand-aware cadence after the initial budget.
 		remaining := len(healthy)
@@ -242,7 +292,7 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 	}
 	trials := st.coldTrials
 	s.explorationMu.Unlock()
-	return explorationDecision{state: st, initial: initial, challenger: challenger, incumbent: best, capturedBest: capturedBest, phase: phase, call: call, trials: trials, roll: roll}
+	return explorationDecision{state: st, initial: initial, challenger: challenger, incumbent: best, capturedBest: capturedBest, phase: phase, call: call, trials: trials, roll: roll, doubt: doubt, doubtTrial: doubtTrial}
 }
 
 // reserveBusinessNode makes normal connections visible to challenger selection.
@@ -282,7 +332,7 @@ func (s *Smart) recordExplorationOutcome(key, domain, proxyName, incumbent, chal
 	}
 	regret := float64(ttfb) - baseline.Mean
 	s.routeTable.UpdateExplorationRegret(key, domain, challenger, regret)
-	if proxyName != incumbent && float64(ttfb)+smartPromotionMinGainMs < baseline.Mean &&
+	if s.routeTable.AllowTTFBPromotion(key, domain, proxyName, time.Now()) && !s.routeTable.CurrentDoubt(key, domain, time.Now()).Download && proxyName != incumbent && float64(ttfb)+smartPromotionMinGainMs < baseline.Mean &&
 		s.routeTable.PromoteTCPBestIfCurrent(key, domain, incumbent, proxyName) {
 		log.Infoln("[Smart] promoted challenger %s for %s after TTFB improved %.0fms -> %dms",
 			proxyName, domain, baseline.Mean, ttfb)

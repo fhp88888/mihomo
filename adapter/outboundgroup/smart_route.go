@@ -143,7 +143,13 @@ func (s *Smart) routeWithBusinessExploration(ctx context.Context, m *C.Metadata,
 		return s.routeWithoutExploration(ctx, m, key, domain, healthy)
 	}
 	log.Debugln("[SmartExplore] decision target=%s call=%d phase=%s proxy=%s incumbent=%s cold_trials=%d roll=%t", domain, call, phase, challenger.Name(), best, trials, roll)
-	release := s.explorationRelease(st, challenger.Name())
+	releaseReservation := s.explorationRelease(st, challenger.Name())
+	release := func() {
+		releaseReservation()
+		if phase == "doubt" {
+			s.routeTable.FinishDoubtTrial(key, domain, decision.doubt.Generation, decision.doubtTrial)
+		}
+	}
 	conn, err := s.dialBusinessRoute(ctx, m, key, domain, challenger, best, true)
 	if err != nil {
 		release()
@@ -281,6 +287,15 @@ func (s *Smart) adaptiveDialWindow(key, domain, proxy string) time.Duration {
 // refreshes their scores, and returns the score-ranked order with best (if any)
 // anchored first.
 func (s *Smart) rankCandidates(key, domain string, proxies []C.Proxy, best C.Proxy) []C.Proxy {
+	if best == nil {
+		retained := s.routeTable.DownloadBestToRetain(key, domain, time.Now())
+		for _, p := range proxies {
+			if p.Name() == retained && p.AliveForTestUrl(s.testUrl) {
+				best = p
+				break
+			}
+		}
+	}
 	over := make([]string, 0, len(proxies))
 	proxyMap := make(map[string]C.Proxy, len(proxies))
 	for _, p := range proxies {
@@ -713,7 +728,10 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 
 	c.AppendToChains(s)
 
-	sampled := s.sampleConnection()
+	sampled := s.sampleConnection() || challenger != ""
+	connectionID := uint64(smartDoubtConnectionID.Add(1))
+	doubtBaseline := s.routeTable.CurrentDoubt(key, domain, time.Now())
+	doubtBest, _ := s.routeTable.GetBestProxy(key, domain)
 	start := time.Now()
 	var firstReadErr atomic.TypedValue[error]
 	var firstReadLatency atomic.Int64
@@ -752,10 +770,17 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			}
 		}
 		if sampled {
+			if err == nil && s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(ttfb), connectionID, false, time.Now()) {
+				log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=ttfb actual=%dms", domain, proxy.Name(), ttfb)
+			}
 			s.routeTable.UpdateTTFB(key, domain, proxy.Name(), ttfb)
 		}
 		if err == nil {
-			s.recordExplorationOutcome(key, domain, proxy.Name(), incumbent, challenger, ttfb, baseline, baselineOK)
+			if doubtBaseline.Active() && proxy.Name() != doubtBest && doubtBest == incumbent && challenger != "" {
+				s.evaluateDoubtTTFB(key, domain, doubtBest, proxy.Name(), ttfb, doubtBaseline)
+			} else {
+				s.recordExplorationOutcome(key, domain, proxy.Name(), incumbent, challenger, ttfb, baseline, baselineOK)
+			}
 		}
 		if err == nil && refreshAfterSample {
 			// A stale-route recheck has completed even if its candidate did not
@@ -770,7 +795,18 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 
 	var live *smartLiveConn
 	if sampled {
-		live = &smartLiveConn{Conn: c, feedback: func(speed float64) {
+		downloadSamples := 0
+		downloadSecondsPerByte := 0.0
+		live = &smartLiveConn{Conn: c, downloadFeedback: func(speed float64) {
+			if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), speed, connectionID, true, time.Now()) {
+				log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=download actual=%.0fB/s", domain, proxy.Name(), speed)
+			}
+			downloadSamples++
+			downloadSecondsPerByte += 1 / speed
+			if (doubtBaseline.Download || doubtBaseline.DownloadValidated) && downloadSamples >= 3 && doubtBest == incumbent && challenger != "" {
+				s.evaluateDoubtDownload(key, domain, doubtBest, proxy.Name(), firstReadLatency.Load(), float64(downloadSamples)/downloadSecondsPerByte, doubtBaseline)
+			}
+		}, feedback: func(speed float64) {
 			s.routeTable.UpdateSpeed(key, domain, proxy.Name(), speed)
 			log.Debugln("[SmartTrace] live-speed key=%s target=%s proxy=%s speed=%.0fB/s", key, domain, proxy.Name(), speed)
 		}}

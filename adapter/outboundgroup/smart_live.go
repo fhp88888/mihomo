@@ -57,11 +57,62 @@ func (w *smartTransferWindow) observe(n int, now time.Time) float64 {
 // dilute an active response stream (or vice versa).
 type smartLiveConn struct {
 	C.Conn
-	mu       sync.Mutex
-	download smartTransferWindow
-	upload   smartTransferWindow
-	stopped  bool
-	feedback func(float64)
+	mu               sync.Mutex
+	download         smartTransferWindow
+	upload           smartTransferWindow
+	stopped          bool
+	downloadFeedback func(float64)
+	feedback         func(float64)
+	longDownload     smartDemandWindow
+}
+
+// A supplementary low-rate window counts time inside reads, excluding time
+// when the consumer is not reading. It only emits after a slow delivery gap;
+// ordinary active windows remain the source of the legacy speed score.
+type smartDemandWindow struct {
+	last           time.Time
+	bytes          int
+	blocked        time.Duration
+	anchored, slow bool
+}
+
+func (w *smartDemandWindow) observe(n int, began, ended time.Time) float64 {
+	if n <= 0 {
+		return 0
+	}
+	if !w.last.IsZero() && began.Sub(w.last) > 100*time.Millisecond {
+		*w = smartDemandWindow{}
+	}
+	duration := ended.Sub(began)
+	w.last = ended
+	if !w.anchored {
+		w.anchored = true
+		return 0
+	}
+	w.bytes += n
+	w.blocked += duration
+	w.slow = w.slow || duration > smartLiveIdleGap
+	if w.blocked > 8*time.Second {
+		*w = smartDemandWindow{last: ended, anchored: true}
+		return 0
+	}
+	if !w.slow || w.bytes < 16*1024 || w.blocked < time.Second {
+		return 0
+	}
+	rate := float64(w.bytes) / w.blocked.Seconds()
+	*w = smartDemandWindow{last: ended, anchored: true}
+	return rate
+}
+
+func (c *smartLiveConn) observeDemand(n int, began, ended time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || c.downloadFeedback == nil {
+		return
+	}
+	if rate := c.longDownload.observe(n, began, ended); rate > 0 {
+		c.downloadFeedback(rate)
+	}
 }
 
 func (c *smartLiveConn) observe(n int, download bool, now time.Time) {
@@ -80,7 +131,12 @@ func (c *smartLiveConn) observe(n int, download bool, now time.Time) {
 	if rate := window.observe(n, now); rate > 0 {
 		// Serialize feedback with stop: close/half-close must not publish an
 		// idle tail or allow an in-flight read to update the route afterwards.
-		c.feedback(rate)
+		if c.feedback != nil {
+			c.feedback(rate)
+		}
+		if download && c.downloadFeedback != nil {
+			c.downloadFeedback(rate)
+		}
 	}
 }
 
@@ -91,15 +147,21 @@ func (c *smartLiveConn) stop() {
 }
 
 func (c *smartLiveConn) Read(p []byte) (n int, err error) {
+	began := time.Now()
 	n, err = c.Conn.Read(p)
-	c.observe(n, true, time.Now())
+	ended := time.Now()
+	c.observe(n, true, ended)
+	c.observeDemand(n, began, ended)
 	return
 }
 
 func (c *smartLiveConn) ReadBuffer(buffer *buf.Buffer) (err error) {
 	before := buffer.Len()
+	began := time.Now()
 	err = c.Conn.ReadBuffer(buffer)
-	c.observe(buffer.Len()-before, true, time.Now())
+	ended := time.Now()
+	c.observe(buffer.Len()-before, true, ended)
+	c.observeDemand(buffer.Len()-before, began, ended)
 	return
 }
 

@@ -97,15 +97,20 @@ type rowEntry struct {
 // own view of every proxy's quality metrics — nothing here is shared with
 // sibling domains in the same row.
 type domainCell struct {
-	domainName     string
-	tcpBestProxy   string
-	udpBestProxy   string
-	tcpProbed      bool
-	lastUsed       int64 // domain LRU/activity timestamp
-	firstUsed      int64 // first observation in this process
-	tcpEvaluatedAt int64 // last time TCP best was evaluated, not merely reused
-	udpEvaluatedAt int64 // last time UDP best was evaluated, not merely reused
-	proxies        map[string]*proxyCell
+	domainName             string
+	tcpBestProxy           string
+	bestGeneration         uint64
+	doubtLeaseUntil        time.Time
+	doubtTrial             uint64
+	doubtNextTrial         time.Time
+	downloadPreferredUntil time.Time
+	udpBestProxy           string
+	tcpProbed              bool
+	lastUsed               int64 // domain LRU/activity timestamp
+	firstUsed              int64 // first observation in this process
+	tcpEvaluatedAt         int64 // last time TCP best was evaluated, not merely reused
+	udpEvaluatedAt         int64 // last time UDP best was evaluated, not merely reused
+	proxies                map[string]*proxyCell
 	// Observation LRU; current TCP and UDP bests are protected on eviction.
 	proxyOrder []string
 }
@@ -138,6 +143,8 @@ func (rt *RouteTable) ShouldExplore(key, domain string, every uint64) bool {
 }
 
 type proxyCell struct {
+	ttfbDoubt             *qualityDoubt
+	downloadDoubt         *qualityDoubt
 	ttfbObservedAt        time.Time // runtime freshness; not restored from persisted observations
 	Name                  string
 	UseCount              int64
@@ -232,10 +239,11 @@ type RouteTable struct {
 	// It backs discovery ordering (exploreOrder) and the REST aggregation
 	// snapshot.  It is NOT part of calculateScore, which uses only the
 	// per-target (cell) view.  A missing proxy means "no aggregation yet".
-	proxyAttrs    map[string]ProxyAttributes
-	exploreCounts map[string]uint64
-	exploreOrder  []string
-	tableDirty    bool
+	proxyAttrs         map[string]ProxyAttributes
+	exploreCounts      map[string]uint64
+	exploreOrder       []string
+	tableDirty         bool
+	nextBestGeneration uint64
 }
 
 // NewRouteTable creates a new RouteTable with the given capacity.
@@ -443,6 +451,12 @@ func (rt *RouteTable) setDomainState(key, domain, proxy string, setBest, tcpProb
 	row := rt.getOrCreateRow(key)
 	cell := rt.getOrCreateDomainCell(row, domain)
 	if setBest {
+		if cell.tcpBestProxy != proxy {
+			rt.nextBestGeneration++
+			cell.bestGeneration = rt.nextBestGeneration
+			cell.downloadPreferredUntil = time.Time{}
+			cell.doubtLeaseUntil = time.Time{}
+		}
 		cell.tcpBestProxy = proxy
 	}
 	cell.tcpProbed = tcpProbed
@@ -1505,6 +1519,9 @@ func (rt *RouteTable) MarkFailed(key, proxy, domain string, penalty float64) {
 
 	if dc.tcpBestProxy == proxy {
 		dc.tcpBestProxy = ""
+		rt.nextBestGeneration++
+		dc.bestGeneration = rt.nextBestGeneration
+		dc.downloadPreferredUntil = time.Time{}
 		dc.tcpProbed = false
 		row.rowDirty = true
 	}
@@ -1814,6 +1831,9 @@ func (rt *RouteTable) RemoveProxy(name string) {
 			}
 			if dc.tcpBestProxy == name {
 				dc.tcpBestProxy = ""
+				rt.nextBestGeneration++
+				dc.bestGeneration = rt.nextBestGeneration
+				dc.downloadPreferredUntil = time.Time{}
 				dc.tcpProbed = false
 				row.rowDirty = true
 			}
