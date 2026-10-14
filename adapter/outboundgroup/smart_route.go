@@ -27,13 +27,8 @@ import (
 const (
 	smartBestProxyFreshness = 1 * time.Second
 	smartTCPFallbackStagger = 200 * time.Millisecond
-	// smartDefaultDialWindow is used until a candidate has a historical dial
-	// sample. Once sampled, its head start is 2.0x the dial-latency EMA, clamped
-	// so scheduler noise cannot trigger spurious fallback and an outlier cannot
-	// delay recovery indefinitely.
-	smartDefaultDialWindow = 400 * time.Millisecond
-	smartMinDialWindow     = 20 * time.Millisecond
-	smartMaxDialWindow     = 2 * time.Second
+	// Give the leading candidate a fixed head start before starting fallback.
+	smartFirstDialWindow = 300 * time.Millisecond
 	// smartEarlyDeathLatencyLimit: a connection that fails before its first
 	// byte within this window is treated as a dead proxy, not a slow target.
 	smartEarlyDeathLatencyLimit = 5 * time.Second
@@ -209,11 +204,11 @@ func (s *Smart) serialTcpConn(ctx context.Context, metadata *C.Metadata, key, do
 		for _, p := range proxies {
 			if p.Name() == bestName && p.AliveForTestUrl(s.testUrl) {
 				// Part 1 dials only the current best.  If it has not connected
-				// within its adaptive dial window, part 2 starts the remaining
+				// within its fixed dial window, part 2 starts the remaining
 				// candidates as a staggered fallback race.  The best remains in
 				// flight and can still win after the fallback has started.
 				ordered := s.rankCandidates(key, domain, proxies, p)
-				firstWindow := s.adaptiveDialWindow(key, domain, p.Name())
+				firstWindow := smartFirstDialWindow
 				raceCtx, finishRace, trackErr := s.raceCoordinator.TrackRace(ctx)
 				if trackErr != nil {
 					return nil, trackErr
@@ -244,7 +239,7 @@ func (s *Smart) serialTcpConn(ctx context.Context, metadata *C.Metadata, key, do
 	if len(ordered) == 0 {
 		return nil, nil
 	}
-	firstWindow := s.adaptiveDialWindow(key, domain, ordered[0].Name())
+	firstWindow := smartFirstDialWindow
 	incumbent, _ := s.routeTable.GetBestProxy(key, domain)
 	log.Debugln("[SmartTrace] stale-rerank key=%s target=%s best=%s first=%s", key, domain, incumbent, ordered[0].Name())
 	incumbentAlive := false
@@ -263,24 +258,6 @@ func (s *Smart) serialTcpConn(ctx context.Context, metadata *C.Metadata, key, do
 		return conn, err
 	}
 	return nil, nil
-}
-
-// adaptiveDialWindow returns 2.0x the candidate's historical dial-latency
-// EMA. A default covers unsampled candidates; bounds keep fallback useful in
-// both very-low-latency tests and pathological histories.
-func (s *Smart) adaptiveDialWindow(key, domain, proxy string) time.Duration {
-	latency, ok := s.routeTable.ProxyDialLatency(key, domain, proxy)
-	if !ok || latency <= 0 {
-		return smartDefaultDialWindow
-	}
-	window := time.Duration(latency*2) * time.Millisecond
-	if window < smartMinDialWindow {
-		return smartMinDialWindow
-	}
-	if window > smartMaxDialWindow {
-		return smartMaxDialWindow
-	}
-	return window
 }
 
 // rankCandidates filters proxies to alive ones (excluding best when given),
@@ -540,7 +517,7 @@ func raceStaggered(ctx context.Context, ordered []C.Proxy, wg *sync.WaitGroup,
 			}
 			// Collapse the head-start if the first candidate failed early, so
 			// fallback starts immediately instead of waiting for the full
-			// adaptive window.
+			// fixed window.
 			if !firstFailed && result.proxy == ordered[0] && next < len(ordered) {
 				firstFailed = true
 				if timer != nil {

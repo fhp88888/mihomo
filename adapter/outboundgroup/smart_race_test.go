@@ -451,38 +451,13 @@ func TestBestFirstRace_BestWinsWithinWindow(t *testing.T) {
 		t.Fatal("serialTcpConn returned nil connection")
 	}
 	elapsed := time.Since(start)
-	if elapsed > smartDefaultDialWindow {
-		t.Fatalf("best win took %v, want within %v", elapsed, smartDefaultDialWindow)
+	if elapsed > smartFirstDialWindow {
+		t.Fatalf("best win took %v, want within %v", elapsed, smartFirstDialWindow)
 	}
 	if bestConn.CloseCount() != 0 {
 		t.Fatalf("winner conn closed %d times", bestConn.CloseCount())
 	}
 	_ = conn.Close()
-}
-
-func TestAdaptiveDialWindow(t *testing.T) {
-	const (
-		key    = "TARGET:example.com"
-		domain = "example.com"
-	)
-	s, rt, pc := newBestRaceSmart()
-	defer pc.Close()
-
-	if got := s.adaptiveDialWindow(key, domain, "unsampled"); got != smartDefaultDialWindow {
-		t.Fatalf("unsampled window = %v, want %v", got, smartDefaultDialWindow)
-	}
-	rt.UpdateLatency(key, domain, "normal", 100)
-	if got := s.adaptiveDialWindow(key, domain, "normal"); got != 200*time.Millisecond {
-		t.Fatalf("sampled window = %v, want 200ms", got)
-	}
-	rt.UpdateLatency(key, domain, "tiny", 1)
-	if got := s.adaptiveDialWindow(key, domain, "tiny"); got != smartMinDialWindow {
-		t.Fatalf("minimum-clamped window = %v, want %v", got, smartMinDialWindow)
-	}
-	rt.UpdateLatency(key, domain, "huge", 2000)
-	if got := s.adaptiveDialWindow(key, domain, "huge"); got != smartMaxDialWindow {
-		t.Fatalf("maximum-clamped window = %v, want %v", got, smartMaxDialWindow)
-	}
 }
 
 func TestBestFirstRace_StaleBestYieldsToFasterFallback(t *testing.T) {
@@ -502,7 +477,7 @@ func TestBestFirstRace_StaleBestYieldsToFasterFallback(t *testing.T) {
 
 	rt.UpdateLatency(key, "example.com", "best", 100)
 	rt.SetBestProxy(key, "example.com", "best")
-	wantWindow := 150 * time.Millisecond
+	wantWindow := 300 * time.Millisecond
 
 	start := time.Now()
 	conn, err := s.serialTcpConn(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com", []C.Proxy{best, second})
@@ -565,10 +540,10 @@ func TestBestFirstRace_BestFailEarlyStartsFallbackImmediately(t *testing.T) {
 	select {
 	case <-secondStarted:
 		elapsed := time.Since(start)
-		if elapsed >= smartDefaultDialWindow {
+		if elapsed >= smartFirstDialWindow {
 			t.Fatalf("second launched after %v, want immediate (best failed early)", elapsed)
 		}
-	case <-time.After(smartDefaultDialWindow):
+	case <-time.After(smartFirstDialWindow):
 		t.Fatal("second proxy never launched after best failed early")
 	}
 
@@ -702,7 +677,7 @@ func TestSmartPolicy_LogSequence_BestWinsAfterFallbackStarts(t *testing.T) {
 	select {
 	case <-secondStarted:
 		// The exclusive window elapsed and the fallback is now in flight.
-	case <-time.After(2 * smartDefaultDialWindow):
+	case <-time.After(2 * smartFirstDialWindow):
 		t.Fatal("fallback did not start after the best exclusive window")
 	}
 	close(bestUnblock)
