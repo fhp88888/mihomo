@@ -670,27 +670,6 @@ func (rt *RouteTable) UpdateLatency(key, domain, proxy string, latency int64) {
 	rt.touchLRU(key)
 }
 
-// ProxyDialLatency returns the historical TCP dial-latency EMA for one
-// (route key, domain, proxy) tuple. The boolean is false until at least one
-// successful dial has contributed a latency sample.
-func (rt *RouteTable) ProxyDialLatency(key, domain, proxy string) (int64, bool) {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return 0, false
-	}
-	dc, ok := row.domainTable[domain]
-	if !ok {
-		return 0, false
-	}
-	cell, ok := dc.proxies[proxy]
-	if !ok || !cell.HasLatencySample {
-		return 0, false
-	}
-	return cell.Latency, true
-}
-
 // ProxyHasTTFBSample reports whether a proxy has an end-to-end first-byte
 // sample for this route key and domain.
 func (rt *RouteTable) ProxyHasTTFBSample(key, domain, proxy string) bool {
