@@ -12,7 +12,7 @@ import (
 
 type firstReadCallBackConn struct {
 	C.Conn
-	callback func(error)
+	callback func(int, error)
 	read     atomic.Bool
 }
 
@@ -21,8 +21,9 @@ func (c *firstReadCallBackConn) Read(b []byte) (n int, err error) {
 		return c.Conn.Read(b)
 	}
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
-			c.callback(err)
+		// A zero-byte, nil-error read is not a first byte or a terminal result.
+		if (n > 0 || err != nil) && c.read.CompareAndSwap(false, true) {
+			c.callback(n, err)
 		}
 	}()
 	return c.Conn.Read(b)
@@ -32,9 +33,11 @@ func (c *firstReadCallBackConn) ReadBuffer(buffer *buf.Buffer) (err error) {
 	if c.read.Load() {
 		return c.Conn.ReadBuffer(buffer)
 	}
+	before := buffer.Len()
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
-			c.callback(err)
+		n := buffer.Len() - before
+		if (n > 0 || err != nil) && c.read.CompareAndSwap(false, true) {
+			c.callback(n, err)
 		}
 	}()
 	return c.Conn.ReadBuffer(buffer)
@@ -58,7 +61,9 @@ func (c *firstReadCallBackConn) ReaderPossiblyReplaceable() bool {
 
 var _ N.ExtendedConn = (*firstReadCallBackConn)(nil)
 
-func NewFirstReadCallBackConn(c C.Conn, callback func(error)) C.Conn {
+// NewFirstReadCallBackConn observes the first data or terminal read. A read
+// returning both data and an error still reports its delivered byte count.
+func NewFirstReadCallBackConn(c C.Conn, callback func(int, error)) C.Conn {
 	return &firstReadCallBackConn{
 		Conn:     c,
 		callback: callback,

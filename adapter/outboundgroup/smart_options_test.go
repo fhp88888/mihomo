@@ -56,8 +56,7 @@ func TestShouldRestoreRouteCellFiltersEvictedDomains(t *testing.T) {
 	}
 }
 
-// Drive the actual read/close callbacks: unselected connections must still
-// penalize resets, while only selected connections contribute TTFB samples.
+// Failure feedback is independent of sampling and must never create a TTFB.
 func TestSmartSampledConnectionFeedback(t *testing.T) {
 	for _, rate := range []float64{1, math.SmallestNonzeroFloat64} {
 		rt := smart.NewRouteTable(10)
@@ -71,7 +70,7 @@ func TestSmartSampledConnectionFeedback(t *testing.T) {
 		_, _ = conn.Read(make([]byte, 1))
 		_ = conn.Close()
 		record := rt.Snapshot("test").Rows[0].Domains[0].Proxies["proxy"]
-		if got := record.Attributes.TTFB > 0; got != (rate == 1) {
+		if record.Attributes.TTFB != 0 {
 			t.Fatalf("rate=%v TTFB=%d", rate, record.Attributes.TTFB)
 		}
 		if record.Attributes.FailedCount != 0.4 {
