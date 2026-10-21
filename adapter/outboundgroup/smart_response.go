@@ -256,6 +256,25 @@ func (s *Smart) responseCandidates(metadata *C.Metadata, proxies []C.Proxy) []C.
 			available = append(available, p)
 		}
 	}
+	if len(available) == 0 {
+		eligible := make([]string, 0, len(proxies))
+		for _, p := range proxies {
+			if p.AliveForTestUrl(s.testUrl) && (metadata.NetWork != C.UDP || p.SupportUDP()) {
+				eligible = append(eligible, p.Name())
+			}
+		}
+		if restored := s.store.RestoreEarliestHostCandidate(s.Name(), s.configName, routeDomain(metadata), eligible, s.maxFailedTimes); restored != "" {
+			log.Infoln("[SmartProbe] Reopened earliest target exclusion group=%s target=%s proxy=%s", s.Name(), routeDomain(metadata), restored)
+		}
+		// Re-read even when this caller did not restore: a concurrent request
+		// may have reopened the candidate while we were waiting for the lock.
+		failed, blocked = s.store.GetHostStatus(s.Name(), s.configName, routeDomain(metadata), s.maxFailedTimes)
+		for _, p := range proxies {
+			if code := failed[p.Name()]; code == 0 || (blocked && code != 1) {
+				available = append(available, p)
+			}
+		}
+	}
 	return s.exitCandidates(metadata, available)
 }
 

@@ -1325,6 +1325,68 @@ func (s *Store) GetHostStatus(group, config, wildcardTarget string, hostFailLimi
 	return
 }
 
+// RestoreEarliestHostCandidate reopens one temporary exclusion only when all
+// eligible candidates are excluded. Selection and clearing share the host lock,
+// so concurrent callers cannot reopen different nodes from the same snapshot.
+// Zero expiry means permanent exclusion; it must never be used to restore use.
+func (s *Store) RestoreEarliestHostCandidate(group, config, target string, names []string, hostFailLimit int) string {
+	if len(names) == 0 {
+		return ""
+	}
+	// Initialise the same authoritative record used by readers and probe updates.
+	s.GetHostStatus(group, config, target, hostFailLimit)
+	path := FormatDBKey(KeyTypeHostFailures, config, group, target)
+	hs, ok := hostStatusCache.Get(path)
+	if !ok {
+		return ""
+	}
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	now := time.Now().Unix()
+	nodes, blocked := buildHostStatusView(hs.Codes, now, hostFailLimit)
+	chosen := ""
+	var earliest int64
+	for _, name := range names {
+		code := nodes[name]
+		if code == 0 || (blocked && code != 1) {
+			return "" // Another caller already restored a usable candidate.
+		}
+		var until int64
+		permanent := false
+		for _, cs := range hs.Codes {
+			if cs == nil {
+				continue
+			}
+			if expiry, exists := cs.Nodes[name]; exists {
+				if expiry == 0 {
+					permanent = true
+				} else if expiry > until {
+					until = expiry
+				}
+			}
+		}
+		if !permanent && until > now && (chosen == "" || until < earliest || until == earliest && name < chosen) {
+			chosen, earliest = name, until
+		}
+	}
+	if chosen == "" {
+		return ""
+	}
+	for _, cs := range hs.Codes {
+		if cs != nil {
+			delete(cs.Nodes, chosen)
+			delete(cs.NodeHosts, chosen)
+			// Keep FailCounts and LastFailure: this is a trial, not proof of recovery.
+		}
+	}
+	hs.rev.Add(1)
+	data, err := json.Marshal(hs)
+	if err == nil {
+		s.AppendToGlobalQueue(StoreOperation{Type: OpSaveHostFailures, Group: group, Config: config, Target: target, Data: data})
+	}
+	return chosen
+}
+
 func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata *C.Metadata, name string, maxFailedTimes int, hostFailLimit int, failure, checked bool, statusCode int64, ttl time.Duration) bool {
 	if !checked {
 		return false
