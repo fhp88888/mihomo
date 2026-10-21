@@ -712,6 +712,8 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	start := time.Now()
 	var firstReadErr atomic.TypedValue[error]
 	var firstReadLatency atomic.Int64
+	var firstReadObserved atomic.Bool
+	var closing atomic.Bool
 	// Capture the related-domain prediction before receiving this connection's
 	// feedback; later peer observations must not rewrite its predicted value.
 	priorPrediction, priorOK := s.routeTable.FreshSimilarTTFBPrior(key, domain, proxy.Name(), time.Now().Add(-priorEvidenceAge))
@@ -726,7 +728,23 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		})
 	}
 
-	c = callback.NewFirstReadCallBackConn(c, func(err error) {
+	c = callback.NewFirstReadCallBackConn(c, func(n int, err error) {
+		firstReadObserved.Store(true)
+		if closing.Load() || s.ignoreFirstReadFailure(err) {
+			return
+		}
+		if n <= 0 {
+			// Failed first reads are reliability evidence, not TTFB samples.
+			// Record immediately; close must not count this failure again.
+			penalty := 0.8
+			if errors.Is(err, syscall.ECONNRESET) {
+				penalty = 0.4
+			}
+			s.routeTable.MarkFailed(key, proxy.Name(), domain, penalty)
+			log.Debugln("[Smart] first-read-failed key=%s target=%s proxy=%s elapsed=%dms penalty=%.1f err=%v",
+				key, domain, proxy.Name(), connectTime+time.Since(start).Milliseconds(), penalty, err)
+			return
+		}
 		// TTFB is end-to-end from dial start: connectTime covers dial →
 		// handshake-done, and time.Since(start) the remainder until the first
 		// byte arrives from the target.
@@ -735,11 +753,8 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			ttfb = 1
 		}
 		firstReadLatency.Store(ttfb)
-		if err != nil {
-			firstReadErr.Store(err)
-		}
 		baseline, baselineOK := s.explorationBaseline(key, domain, incumbent, challenger)
-		if sampled && err == nil && priorOK {
+		if sampled && priorOK {
 			if priorContextOK {
 				s.priorModel.record(domain, proxy.Name(), priorPrediction.Mean, float64(ttfb), time.Now())
 			} else {
@@ -747,19 +762,17 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			}
 		}
 		if sampled {
-			if err == nil && s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(ttfb), connectionID, false, time.Now()) {
+			if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(ttfb), connectionID, false, time.Now()) {
 				log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=ttfb actual=%dms", domain, proxy.Name(), ttfb)
 			}
 			s.routeTable.UpdateTTFB(key, domain, proxy.Name(), ttfb)
 		}
-		if err == nil {
-			if doubtBaseline.Active() && proxy.Name() != doubtBest && doubtBest == incumbent && challenger != "" {
-				s.evaluateDoubtTTFB(key, domain, doubtBest, proxy.Name(), ttfb, doubtBaseline)
-			} else {
-				s.recordExplorationOutcome(key, domain, proxy.Name(), incumbent, challenger, ttfb, baseline, baselineOK)
-			}
+		if doubtBaseline.Active() && proxy.Name() != doubtBest && doubtBest == incumbent && challenger != "" {
+			s.evaluateDoubtTTFB(key, domain, doubtBest, proxy.Name(), ttfb, doubtBaseline)
+		} else {
+			s.recordExplorationOutcome(key, domain, proxy.Name(), incumbent, challenger, ttfb, baseline, baselineOK)
 		}
-		if err == nil && refreshAfterSample {
+		if refreshAfterSample {
 			// A stale-route recheck has completed even if its candidate did not
 			// beat the incumbent. Without this, every subsequent request remains
 			// stale and repeats the same forced challenger trial.
@@ -791,6 +804,9 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	}
 
 	return callback.NewCloseCallbackConn(c, func() {
+		// Close runs before closing the underlying socket, so a read released
+		// by our own close is ignored even if it returns EOF or a reset.
+		closing.Store(true)
 		if live != nil {
 			live.stop()
 		}
@@ -814,14 +830,23 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			}
 		}
 
-		// check for TCP RST or early death and mark-failed if necessary
-		s.checkResetByPeer(key, domain, proxy.Name(), readErr)
-		s.checkEarlyDeath(key, domain, proxy.Name(), readErr, firstRead, tracker)
+		// A terminal first read has already been classified above. Only a
+		// handshake-write failure without a first read remains to classify.
+		if !firstReadObserved.Load() && !s.ignoreFirstReadFailure(readErr) {
+			s.checkResetByPeer(key, domain, proxy.Name(), readErr)
+			s.checkEarlyDeath(key, domain, proxy.Name(), readErr, firstRead, tracker)
+		}
 
 		if tracker != nil && smart.ResponseProbeEligible(metadata, float64(tracker.Info().DownloadTotal.Load())/1024/1024, false) {
 			s.probeAfterClose(metadata, proxy)
 		}
 	})
+}
+
+// Explicit cancellation, local socket closure, and group shutdown are lifecycle
+// events. Deadlines alone remain real failures when the first read has no data.
+func (s *Smart) ignoreFirstReadFailure(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) || s.ctx != nil && s.ctx.Err() != nil
 }
 
 // checkResetByPeer penalizes a proxy when a connection was aborted with a TCP RST
