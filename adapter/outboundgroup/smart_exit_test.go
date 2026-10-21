@@ -71,7 +71,9 @@ func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 	if len(got) != 1 || got[0] != untried {
 		t.Fatal("fallback bypassed explicit HTTP bans or lost usable trial")
 	}
-	if got := s.responseCandidates(m, []C.Proxy{a, b}); len(got) != 0 {
+	// Test the exit layer itself with no HTTP-eligible nodes. The response
+	// layer now deliberately reopens one node when every candidate is banned.
+	if got := s.exitCandidates(m, nil); len(got) != 0 {
 		t.Fatal("class fallback resurrected HTTP banned node")
 	}
 	s.selected = a.Name()

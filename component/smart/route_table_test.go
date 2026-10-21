@@ -327,8 +327,21 @@ func TestSimilarFailedCountIncludesFailureOnlyAndObservedZeros(t *testing.T) {
 		t.Fatalf("decayed shared failure = %v, want %v", got, want)
 	}
 	rt.IncrementUseCount("ASN:1", "example.com", proxy)
-	if got := rt.SimilarFailedCount("TARGET:local", domain, proxy); got != 0 {
-		t.Fatalf("successful source did not reset shared penalty: %v", got)
+	want = 1.7 * .875 / (.875 + 5.0/6)
+	if got := rt.SimilarFailedCount("TARGET:local", domain, proxy); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("successful source did not gradually reduce shared penalty: got %v, want %v", got, want)
+	}
+}
+
+func TestSuccessfulDialsGraduallyReduceFailurePenalty(t *testing.T) {
+	rt := NewRouteTable(10)
+	rt.SetBestProxy("key", testDomain, "p")
+	rt.MarkFailed("key", "p", testDomain, 0.5)
+	for i, want := range []float64{0.3, 0.1, 0, 0} {
+		rt.IncrementUseCount("key", testDomain, "p")
+		if got := rt.ProxyFailedCount("key", testDomain, "p"); math.Abs(got-want) > 1e-9 {
+			t.Fatalf("dial %d: got penalty %v, want %v", i, got, want)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net/netip"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,10 +151,12 @@ func (s *Smart) restoreRouteTable(rt *smart.RouteTable, configName string) {
 	rawRows, rowErr := store.LoadRouteRows(configName, s.Name())
 	rowMeta := make(map[string]smart.PersistedRow, len(rawRows))
 	var liveRows map[string]struct{}
+	var rowOrder []string
 	if rowErr == nil {
 		if data, ok := rawRows[smart.RouteTableMetaKey]; ok {
 			var tableMeta smart.PersistedTable
 			if json.Unmarshal(data, &tableMeta) == nil {
+				rowOrder = tableMeta.Rows
 				liveRows = make(map[string]struct{}, len(tableMeta.Rows))
 				for _, key := range tableMeta.Rows {
 					liveRows[key] = struct{}{}
@@ -161,7 +164,17 @@ func (s *Smart) restoreRouteTable(rt *smart.RouteTable, configName string) {
 			}
 			delete(rawRows, smart.RouteTableMetaKey)
 		}
-		for key, data := range rawRows {
+		if liveRows == nil {
+			for key := range rawRows {
+				rowOrder = append(rowOrder, key)
+			}
+			sort.Strings(rowOrder)
+		}
+		for _, key := range rowOrder {
+			data, exists := rawRows[key]
+			if !exists {
+				continue
+			}
 			if liveRows != nil {
 				if _, live := liveRows[key]; !live {
 					continue
@@ -177,50 +190,63 @@ func (s *Smart) restoreRouteTable(rt *smart.RouteTable, configName string) {
 		if len(rowMeta) > 0 {
 			log.Infoln("[Smart] Restored %d route rows (best proxy) for group [%s]", len(rowMeta), s.Name())
 		}
+		// Metadata restoration applies current row/domain capacities. Only its
+		// survivors may receive cells: stale disk records must not recreate
+		// rows/domains that those bounds just evicted.
+		if liveRows != nil || len(rowMeta) > 0 {
+			liveRows = make(map[string]struct{})
+			for _, row := range rt.Snapshot(s.Name()).Rows {
+				liveRows[row.Key] = struct{}{}
+				pr := rowMeta[row.Key]
+				if len(pr.Domains) > 0 {
+					retained := make(map[string]smart.PersistedDomain, len(row.Domains))
+					for _, domain := range row.Domains {
+						retained[domain.Name] = pr.Domains[domain.Name]
+					}
+					pr.Domains = retained
+					rowMeta[row.Key] = pr
+				}
+			}
+		}
 	} else {
 		log.Debugln("[Smart] No persisted route rows for group [%s]: %v", s.Name(), rowErr)
 	}
 
-	rawCells, err := store.LoadRouteCells(configName, s.Name())
+	scanned, loaded := 0, 0
+	err := store.WalkRouteCells(configName, s.Name(), func(keyProxy string, data []byte) {
+		scanned++
+		// keyProxy format: {routeKey}/{domain}/{proxyName}
+		lastSlash := strings.LastIndex(keyProxy, "/")
+		if lastSlash < 0 {
+			return
+		}
+		proxy := keyProxy[lastSlash+1:]
+		rest := keyProxy[:lastSlash]
+		secondSlash := strings.LastIndex(rest, "/")
+		if secondSlash < 0 {
+			// Legacy 2-part {routeKey}/{proxyName} format from before
+			// per-domain metrics: no domain to restore into, so drop it —
+			// the proxy simply re-learns from business traffic on next use.
+			return
+		}
+		key := rest[:secondSlash]
+		domain := rest[secondSlash+1:]
+		if !shouldRestoreRouteCell(liveRows, rowMeta, key, domain) {
+			return
+		}
+		var pc smart.PersistedCell
+		if json.Unmarshal(data, &pc) != nil {
+			return
+		}
+		rt.RestoreRow(key, domain, proxy, pc)
+		loaded++
+	})
 	if err != nil {
-		log.Debugln("[Smart] No persisted route data for group [%s]: %v", s.Name(), err)
+		log.Debugln("[Smart] Failed to scan persisted route data for group [%s]: %v", s.Name(), err)
 		return
 	}
-
-	if len(rawCells) > 0 {
-		log.Infoln("[Smart] Loaded %d persisted route cells from cache.db for group [%s], restoring...", len(rawCells), s.Name())
-
-		loaded := 0
-		for keyProxy, data := range rawCells {
-			var pc smart.PersistedCell
-			if json.Unmarshal(data, &pc) != nil {
-				continue
-			}
-			// keyProxy format: {routeKey}/{domain}/{proxyName}
-			lastSlash := strings.LastIndex(keyProxy, "/")
-			if lastSlash < 0 {
-				continue
-			}
-			proxy := keyProxy[lastSlash+1:]
-			rest := keyProxy[:lastSlash]
-			secondSlash := strings.LastIndex(rest, "/")
-			if secondSlash < 0 {
-				// Legacy 2-part {routeKey}/{proxyName} format from before
-				// per-domain metrics: no domain to restore into, so drop it —
-				// the proxy simply re-learns from business traffic on next use.
-				continue
-			}
-			key := rest[:secondSlash]
-			domain := rest[secondSlash+1:]
-			if !shouldRestoreRouteCell(liveRows, rowMeta, key, domain) {
-				continue
-			}
-			rt.RestoreRow(key, domain, proxy, pc)
-			loaded++
-		}
-		if loaded > 0 {
-			log.Infoln("[Smart] Restored %d persisted route cells for group [%s]", loaded, s.Name())
-		}
+	if scanned > 0 {
+		log.Infoln("[Smart] Scanned %d persisted route cells, restored %d for group [%s]", scanned, loaded, s.Name())
 	}
 
 }

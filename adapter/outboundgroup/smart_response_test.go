@@ -2,7 +2,9 @@ package outboundgroup
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	stdhttp "net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -23,6 +25,58 @@ import (
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
+
+func TestSmartRestoreFiltersLiveSetBeforeApplyingCellCapacity(t *testing.T) {
+	s := newResponseSmart(t, newResponseProxy("p00", 200))
+	var ops []smart.StoreOperation
+	put := func(kind int, key string, value any) {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops = append(ops, smart.StoreOperation{Type: kind, Group: s.Name(), Config: s.configName, Target: key, Data: data})
+	}
+	put(smart.OpSaveRouteMeta, smart.RouteTableMetaKey, smart.PersistedTable{Rows: []string{"TARGET:old", "ASN:1", "ASN:2"}})
+	for _, key := range []string{"TARGET:old", "ASN:1", "ASN:2", "ASN:stale"} {
+		pr := smart.PersistedRow{Domains: make(map[string]smart.PersistedDomain)}
+		for d := 0; d < 55; d++ {
+			domain := fmt.Sprintf("d%03d.example.com", d)
+			pr.Domains[domain] = smart.PersistedDomain{TCPBestProxy: "p00"}
+			for p := 0; p < 14; p++ {
+				put(smart.OpSaveRoute, fmt.Sprintf("%s/%s/p%02d", key, domain, p), smart.PersistedCell{TTFB: 123, HasTTFBSample: true})
+			}
+		}
+		put(smart.OpSaveRouteMeta, key, pr)
+		put(smart.OpSaveRoute, key+"/evicted.example.com/p00", smart.PersistedCell{TTFB: 999, HasTTFBSample: true})
+	}
+	if err := s.store.BatchSave(ops); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		rt := smart.NewRouteTable(2)
+		s.restoreRouteTable(rt, s.configName)
+		snapshot := rt.Snapshot(s.Name())
+		if len(snapshot.Rows) != 2 {
+			t.Fatalf("restored %d rows", len(snapshot.Rows))
+		}
+		for _, row := range snapshot.Rows {
+			if row.Key != "ASN:1" && row.Key != "ASN:2" {
+				t.Fatalf("evicted row resurrected: %s", row.Key)
+			}
+			if len(row.Domains) != smart.MaxDomainsPerNormalASRow {
+				t.Fatalf("domain capacity changed: %d", len(row.Domains))
+			}
+			for _, domain := range row.Domains {
+				if domain.Name < "d005.example.com" || domain.Name == "evicted.example.com" {
+					t.Fatalf("evicted domain resurrected: %s", domain.Name)
+				}
+				if len(domain.Proxies) != smart.MaxProxyCellsPerDomain || domain.Proxies["p00"].Attributes.TTFB != 123 {
+					t.Fatalf("cell recovery truncated or lost best: %+v", domain)
+				}
+			}
+		}
+	}
+}
 
 type responseTestProxy struct {
 	*stubProxy
@@ -160,8 +214,8 @@ func TestSmartResponseCloseHookAndLimits(t *testing.T) {
 	if p.probes.Load() != 1 {
 		t.Fatal("close hook did not probe tiny HTTPS response")
 	}
-	if nodes := s.responseCandidates(m, []C.Proxy{p}); len(nodes) != 0 {
-		t.Fatal("429 did not avoid node")
+	if nodes, _ := s.store.GetHostStatus(s.Name(), s.configName, routeDomain(m), s.maxFailedTimes); nodes[p.Name()] != 2 {
+		t.Fatal("429 did not record an exclusion")
 	}
 	probeResponse(t, s, p, m)
 	if p.probes.Load() != 1 {
@@ -184,8 +238,10 @@ func TestSmartResponseCloseHookAndLimits(t *testing.T) {
 	if p.probes.Load() != 1 {
 		t.Fatal("unnecessary response probe")
 	}
-	if conn, err := s.tcpRoute(context.Background(), m); err == nil || conn != nil {
-		t.Fatal("all refused nodes silently admitted")
+	if conn, err := s.tcpRoute(context.Background(), m); err != nil || conn == nil {
+		t.Fatalf("all refused nodes did not reopen a business route: %v", err)
+	} else {
+		conn.Close()
 	}
 }
 
@@ -251,7 +307,8 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 	}
 	defer ca.ResetCertificate()
 	proxy := adapter.NewProxy(outbound.NewDirect())
-	s := newResponseSmart(t, proxy)
+	spare := newResponseProxy("spare", 200)
+	s := newResponseSmart(t, proxy, spare)
 	host := strings.TrimPrefix(server.URL, "https://")
 	m := &C.Metadata{Host: host, WildcardTarget: host, SmartTarget: host}
 	for _, tc := range []struct {
@@ -269,14 +326,14 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 			t.Fatal("real Retry-After ignored")
 		}
 		s.applyNodeAnswer(m, proxy.Name(), verdict)
-		nodes := s.responseCandidates(m, []C.Proxy{proxy})
-		if tc.action == smart.VerdictRecord && len(nodes) != 0 {
+		nodes := s.responseCandidates(m, []C.Proxy{proxy, spare})
+		if tc.action == smart.VerdictRecord && (len(nodes) != 1 || nodes[0] != spare) {
 			t.Fatal("real refusal not recorded")
 		}
-		if tc.action == smart.VerdictIgnore && len(nodes) != 0 {
+		if tc.action == smart.VerdictIgnore && (len(nodes) != 1 || nodes[0] != spare) {
 			t.Fatal("cross-host redirect cleared avoidance")
 		}
-		if tc.action == smart.VerdictReachable && len(nodes) != 1 {
+		if tc.action == smart.VerdictReachable && len(nodes) != 2 {
 			t.Fatal("real success did not recover")
 		}
 	}

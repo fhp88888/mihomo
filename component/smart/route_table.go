@@ -1222,9 +1222,8 @@ func (rt *RouteTable) UpdateSpeed(key, domain, proxy string, speed float64) {
 	rt.touchLRU(key)
 }
 
-// IncrementUseCount increments the use counter for a proxy within a route
-// key's domain.  Also resets failedCount since a successful use means the
-// proxy is working.
+// IncrementUseCount records a successful dial and gradually reduces its penalty.
+// Establishment alone does not prove that the connection can serve traffic.
 func (rt *RouteTable) IncrementUseCount(key, domain, proxy string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -1232,7 +1231,7 @@ func (rt *RouteTable) IncrementUseCount(key, domain, proxy string) {
 	dc := rt.getOrCreateDomainCell(row, domain)
 	cell := rt.getOrCreateCell(dc, proxy)
 	cell.UseCount++
-	cell.FailedCount = 0
+	cell.FailedCount = math.Max(cell.FailedCount-0.2, 0)
 	cell.Dirty = true
 	rt.touchDomainLRU(row, domain)
 	row.lastUsed = time.Now().Unix()
@@ -1718,7 +1717,15 @@ func (rt *RouteTable) RestoreRowMeta(key string, pr PersistedRow) {
 	now := time.Now().Unix()
 
 	if len(pr.Domains) > 0 {
-		for domain, pd := range pr.Domains {
+		// Old metadata has no domain LRU order; use a stable order when applying
+		// the current capacity instead of choosing survivors by map iteration.
+		domains := make([]string, 0, len(pr.Domains))
+		for domain := range pr.Domains {
+			domains = append(domains, domain)
+		}
+		sort.Strings(domains)
+		for _, domain := range domains {
+			pd := pr.Domains[domain]
 			cell := rt.getOrCreateDomainCell(row, domain)
 			cell.tcpBestProxy = pd.TCPBestProxy
 			if cell.tcpBestProxy == "" {

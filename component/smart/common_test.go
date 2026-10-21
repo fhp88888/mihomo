@@ -283,6 +283,48 @@ func TestRouteMetaRoundtrip_QueuedOnly(t *testing.T) {
 	}
 }
 
+func TestRouteRestoreReadsBeyondQueryLimitAndOverlaysQueue(t *testing.T) {
+	store, path := newTestStore(t)
+	defer closeTestStore(t, path)
+	globalCacheParams.mutex.Lock()
+	oldLimit := globalCacheParams.MaxTargets
+	globalCacheParams.MaxTargets = 500
+	globalCacheParams.mutex.Unlock()
+	defer func() {
+		globalCacheParams.mutex.Lock()
+		globalCacheParams.MaxTargets = oldLimit
+		globalCacheParams.mutex.Unlock()
+	}()
+	ops := makeRouteMetaOps(600, "restore", "cfg")
+	for i := 0; i < 600; i++ {
+		ops = append(ops, StoreOperation{Type: OpSaveRoute, Group: "restore", Config: "cfg", Target: fmt.Sprintf("ASN:%d/example.com/p", i), Data: []byte(`{"ttfb":123}`)})
+	}
+	if err := store.BatchSave(ops); err != nil {
+		t.Fatal(err)
+	}
+	// Populate the ordinary random query cache; restore must ignore it.
+	limited, err := store.GetSubBytesByPath(FormatDBKey(KeyTypeRouteMeta, "cfg", "restore"))
+	if err != nil || len(limited) != 250 {
+		t.Fatalf("query setup: len=%d err=%v", len(limited), err)
+	}
+	store.AppendToGlobalQueue(
+		StoreOperation{Type: OpSaveRouteMeta, Group: "restore", Config: "cfg", Target: "ASN:1000", Data: []byte(`{"best_proxy":"updated"}`)},
+		StoreOperation{Type: OpSaveRoute, Group: "restore", Config: "cfg", Target: "ASN:0/example.com/p", Data: []byte(`{"ttfb":456}`)},
+		StoreOperation{Type: OpSaveRoute, Group: "restore", Config: "cfg", Target: "ASN:new/example.com/p", Data: []byte(`{"ttfb":789}`)},
+	)
+	rows, err := store.LoadRouteRows("cfg", "restore")
+	if err != nil || len(rows) != 600 || string(rows["ASN:1000"]) != `{"best_proxy":"updated"}` {
+		t.Fatalf("restore lost rows or pending metadata: len=%d err=%v", len(rows), err)
+	}
+	cells := make(map[string]string)
+	if err := store.WalkRouteCells("cfg", "restore", func(key string, value []byte) { cells[key] = string(value) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(cells) != 601 || cells["ASN:0/example.com/p"] != `{"ttfb":456}` || cells["ASN:new/example.com/p"] != `{"ttfb":789}` {
+		t.Fatalf("restore truncated cells or lost queued updates: count=%d", len(cells))
+	}
+}
+
 func TestFlushByGroupDeletesRouteMeta(t *testing.T) {
 	store, dbPath := newTestStore(t)
 	defer closeTestStore(t, dbPath)

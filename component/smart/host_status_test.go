@@ -4,11 +4,64 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
 )
+
+func TestRestoreEarliestHostCandidateAtomicAndPersistent(t *testing.T) {
+	store, path := newTestStore(t)
+	defer closeTestStore(t, path)
+	cfg, group, target := filepath.Base(path), "g", "reopen.example.com"
+	meta := &C.Metadata{Host: target}
+	key := FormatDBKey(KeyTypeHostFailures, cfg, group, target)
+	t.Cleanup(func() { hostStatusCache.Delete(key) })
+	for name, ttl := range map[string]time.Duration{"first": time.Minute, "later": time.Hour, "outside": time.Second} {
+		store.UpdateHostStatus(group, cfg, target, meta, name, 5, 5, true, true, 2, ttl)
+	}
+	store.UpdateHostStatus(group, cfg, target, meta, "permanent", 5, 5, true, true, 1, 0)
+	var wg sync.WaitGroup
+	var restored atomic.Int32
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := store.RestoreEarliestHostCandidate(group, cfg, target, []string{"later", "first", "permanent"}, 5)
+			if name != "" {
+				if name != "first" {
+					t.Errorf("reopened %q instead of earliest eligible temporary node", name)
+				}
+				restored.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if restored.Load() != 1 {
+		t.Fatalf("reopened %d nodes concurrently", restored.Load())
+	}
+	hs, _ := hostStatusCache.Get(key)
+	if hs.Codes[2].FailCounts["first"] != 1 || hs.LastFailure == 0 {
+		t.Fatal("reopening erased failure history")
+	}
+	if err := store.FlushQueue(true); err != nil {
+		t.Fatal(err)
+	}
+	hostStatusCache.Delete(key)
+	nodes, _ := store.GetHostStatus(group, cfg, target, 5)
+	if nodes["first"] != 0 || nodes["later"] != 2 || nodes["permanent"] != 1 || nodes["outside"] != 2 {
+		t.Fatalf("wrong restored exclusions: %v", nodes)
+	}
+	store.UpdateHostStatus(group, cfg, target, meta, "first", 5, 5, true, true, 2, time.Minute)
+	hs, _ = hostStatusCache.Get(key)
+	if hs.Codes[2].FailCounts["first"] != 2 || time.Until(time.Unix(hs.Codes[2].Nodes["first"], 0)) < 14*time.Minute {
+		t.Fatal("next refusal lost the previous backoff")
+	}
+	if name := store.RestoreEarliestHostCandidate(group, cfg, target, []string{"permanent"}, 5); name != "" {
+		t.Fatal("permanent exclusion was reopened")
+	}
+}
 
 func TestHostAnswerExpiryPersistenceAndRecovery(t *testing.T) {
 	store, path := newTestStore(t)
