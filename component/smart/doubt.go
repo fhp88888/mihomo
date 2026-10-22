@@ -17,8 +17,8 @@ type Doubt struct {
 
 func (d Doubt) Active() bool { return d.TTFB || d.Download }
 
-// A bounded ring caps evidence from one long-lived flow. Download needs three
-// bad windows from at least two flows; TTFB needs two independent first reads.
+// A bounded ring caps evidence at one vote per connection. Download needs
+// three bad completed transfers; TTFB needs two independent first reads.
 type doubtVote struct {
 	connection uint64
 	count      int
@@ -58,9 +58,9 @@ func (q *qualityDoubt) observe(value float64, connection uint64, download bool, 
 		if q.started.IsZero() {
 			q.started = now
 		}
-		limit, threshold := 1, 2
+		threshold := 2
 		if download {
-			limit, threshold = 2, 3
+			threshold = 3
 		}
 		var vote *doubtVote
 		for i := range q.votes {
@@ -74,7 +74,7 @@ func (q *qualityDoubt) observe(value float64, connection uint64, download bool, 
 			*vote = doubtVote{connection: connection}
 			q.next = (q.next + 1) % len(q.votes)
 		}
-		if vote.count < limit {
+		if vote.count == 0 {
 			vote.count++
 			q.bad++
 			q.good = 0

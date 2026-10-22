@@ -85,11 +85,11 @@ func TestEMALatency(t *testing.T) {
 		t.Fatalf("expected first latency=100, got %d", rec.Attributes.Latency)
 	}
 
-	// Second sample: EMA = old*3/4 + new*1/4 = 100*3/4 + 40*1/4 = 85
+	// Second sample: EMA = old*4/5 + new*1/5 = 100*4/5 + 40*1/5 = 88
 	rt.UpdateLatency(key, testDomain, proxy, 40)
 	snap = rt.Snapshot("test")
 	rec = domainProxies(snap.Rows[0], testDomain)[proxy]
-	expected := int64(float64(100)*3.0/4.0 + float64(40)/4.0)
+	expected := int64(float64(100)*4.0/5.0 + float64(40)/5.0)
 	if rec.Attributes.Latency != expected {
 		t.Fatalf("expected EMA latency=%d, got %d", expected, rec.Attributes.Latency)
 	}
@@ -108,7 +108,7 @@ func TestEMAPkgLoss(t *testing.T) {
 
 	rt.UpdatePkgLoss(key, testDomain, proxy, 0.04)
 	snap = rt.Snapshot("test")
-	expected := 0.01*3.0/4.0 + 0.04/4.0
+	expected := 0.01*4.0/5.0 + 0.04/5.0
 	got := domainProxies(snap.Rows[0], testDomain)[proxy].Attributes.PkgLoss
 	if got < expected-0.001 || got > expected+0.001 {
 		t.Fatalf("expected EMA pkg_loss=%.4f, got %.4f", expected, got)
@@ -139,17 +139,17 @@ func TestEMAJitter(t *testing.T) {
 	if rec.Attributes.Jitter != 60 {
 		t.Fatalf("expected first jitter=60, got %.2f", rec.Attributes.Jitter)
 	}
-	// EMA ttfb = 100*3/4 + 40/4 = 85
-	if rec.Attributes.TTFB != 85 {
-		t.Fatalf("expected EMA ttfb=85, got %d", rec.Attributes.TTFB)
+	// EMA ttfb = 100*4/5 + 40/5 = 88
+	if rec.Attributes.TTFB != 88 {
+		t.Fatalf("expected EMA ttfb=88, got %d", rec.Attributes.TTFB)
 	}
 
-	// Third sample: previous EMA ttfb was 85, new sample 100.
-	// deviation = |100-85| = 15. Jitter EMA = 60*3/4 + 15/4 = 48.75.
+	// Third sample: previous EMA ttfb was 88, new sample 100.
+	// deviation = |100-88| = 12. Jitter EMA = 60*4/5 + 12/5 = 50.4.
 	rt.UpdateTTFB(key, testDomain, proxy, 100)
 	snap = rt.Snapshot("test")
 	rec = domainProxies(snap.Rows[0], testDomain)[proxy]
-	expectedJitter := 60*3.0/4.0 + 15.0/4.0
+	expectedJitter := 60*4.0/5.0 + 12.0/5.0
 	if rec.Attributes.Jitter < expectedJitter-0.01 || rec.Attributes.Jitter > expectedJitter+0.01 {
 		t.Fatalf("expected jitter=%.2f, got %.2f", expectedJitter, rec.Attributes.Jitter)
 	}
@@ -168,7 +168,7 @@ func TestEMASpeed(t *testing.T) {
 
 	rt.UpdateSpeed(key, testDomain, proxy, 20971520)
 	snap = rt.Snapshot("test")
-	expected := 10485760.0*3.0/4.0 + 20971520.0/4.0
+	expected := 10485760.0*4.0/5.0 + 20971520.0/5.0
 	got := domainProxies(snap.Rows[0], testDomain)[proxy].Attributes.Speed
 	if got < expected-1 || got > expected+1 {
 		t.Fatalf("expected EMA speed=%.0f, got %.0f", expected, got)
@@ -1220,7 +1220,7 @@ func TestPkgLossZeroUpdatesEMA(t *testing.T) {
 	// Update with 0% loss — EMA should decay toward 0
 	rt.UpdatePkgLoss(key, testDomain, proxy, 0.0)
 	snap = rt.Snapshot("test")
-	expected := 0.1*3.0/4.0 + 0.0/4.0 // = 0.075
+	expected := 0.1*4.0/5.0 + 0.0/5.0 // = 0.08
 	got := domainProxies(snap.Rows[0], testDomain)[proxy].Attributes.PkgLoss
 	if got < expected-0.001 || got > expected+0.001 {
 		t.Fatalf("expected pkg_loss=%.4f after 0%% update, got %.4f", expected, got)
@@ -1229,7 +1229,7 @@ func TestPkgLossZeroUpdatesEMA(t *testing.T) {
 	// Second 0% update — should decay further
 	rt.UpdatePkgLoss(key, testDomain, proxy, 0.0)
 	snap = rt.Snapshot("test")
-	expected = expected*3.0/4.0 + 0.0/4.0 // = 0.05625
+	expected = expected*4.0/5.0 + 0.0/5.0 // = 0.064
 	got = domainProxies(snap.Rows[0], testDomain)[proxy].Attributes.PkgLoss
 	if got < expected-0.001 || got > expected+0.001 {
 		t.Fatalf("expected pkg_loss=%.4f after second 0%% update, got %.4f", expected, got)

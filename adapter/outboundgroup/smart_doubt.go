@@ -9,6 +9,11 @@ import (
 	"github.com/metacubex/mihomo/log"
 )
 
+const (
+	smartDownloadSampleBytes     = 32 * 1024
+	smartDownloadValidationBytes = 3 * smartDownloadSampleBytes
+)
+
 var smartDoubtConnectionID atomic.Uint64
 
 func (s *Smart) evaluateDoubtTTFB(key, domain, best, candidate string, ttfb int64, baseline smart.Doubt) {

@@ -49,8 +49,11 @@ func TestDownloadDoubtRequiresIndependentFlowsAndIgnoresInvalid(t *testing.T) {
 			t.Fatal("one long flow raised doubt")
 		}
 	}
-	if !q.observe(10000, 5, true, now) {
-		t.Fatal("second slow flow did not raise doubt")
+	if q.observe(10000, 5, true, now) {
+		t.Fatal("two completed transfers raised doubt")
+	}
+	if !q.observe(10000, 6, true, now) {
+		t.Fatal("three slow completed transfers did not raise doubt")
 	}
 	ref := q.reference
 	for _, v := range []float64{0, -1, math.NaN(), math.Inf(1)} {
@@ -95,22 +98,22 @@ func TestDoubtLeaseGenerationAndTargetIsolation(t *testing.T) {
 	}
 }
 
-func TestDownloadBadWindowInterruptsRecoveryEvenWhenVoteCapped(t *testing.T) {
+func TestDownloadBadTransferInterruptsRecovery(t *testing.T) {
 	q := qualityDoubt{}
 	now := time.Now()
 	for i := uint64(1); i <= 3; i++ {
 		q.observe(1000000, i, true, now)
 	}
-	q.observe(10000, 4, true, now)
-	q.observe(10000, 4, true, now)
-	q.observe(10000, 5, true, now)
-	q.observe(1000000, 6, true, now)
-	q.observe(10000, 4, true, now) // same long flow has already used its vote budget
-	q.observe(1000000, 7, true, now)
-	if !q.active {
-		t.Fatal("capped bad feedback failed to interrupt recovery")
+	for i := uint64(4); i <= 6; i++ {
+		q.observe(10000, i, true, now)
 	}
-	q.observe(1000000, 8, true, now)
+	q.observe(1000000, 7, true, now)
+	q.observe(10000, 8, true, now)
+	q.observe(1000000, 9, true, now)
+	if !q.active {
+		t.Fatal("bad transfer failed to interrupt recovery")
+	}
+	q.observe(1000000, 10, true, now)
 	if q.active {
 		t.Fatal("independent clean recovery failed")
 	}

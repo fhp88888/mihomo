@@ -54,26 +54,6 @@ func TestDoubtSchedulesEarlyTrialAndDoesNotDuplicate(t *testing.T) {
 	}
 }
 
-func TestDemandWindowCapturesSlowTransferAndExcludesConsumerIdle(t *testing.T) {
-	now := time.Now()
-	w := smartDemandWindow{}
-	w.observe(8192, now, now)
-	if v := w.observe(8192, now, now.Add(600*time.Millisecond)); v != 0 {
-		t.Fatal("tiny window sampled")
-	}
-	if v := w.observe(8192, now.Add(600*time.Millisecond), now.Add(1200*time.Millisecond)); v < 13000 || v > 14000 {
-		t.Fatalf("slow transfer lost: %f", v)
-	}
-	w = smartDemandWindow{}
-	w.observe(65536, now, now)
-	for i := 1; i < 10; i++ {
-		start := now.Add(time.Duration(i) * time.Second)
-		if w.observe(65536, start, start.Add(time.Millisecond)) > 0 {
-			t.Fatal("consumer idle became slow transfer")
-		}
-	}
-}
-
 func TestDownloadValidatedBestSurvivesStaleScoreRanking(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
