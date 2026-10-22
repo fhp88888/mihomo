@@ -783,40 +783,38 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			key, domain, proxy.Name(), connectTime, tcpConnectTime.Milliseconds(), ttfb)
 	})
 
-	var live *smartLiveConn
-	if sampled {
-		downloadSamples := 0
-		downloadSecondsPerByte := 0.0
-		live = &smartLiveConn{Conn: c, downloadFeedback: func(speed float64) {
-			if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), speed, connectionID, true, time.Now()) {
-				log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=download actual=%.0fB/s", domain, proxy.Name(), speed)
-			}
-			downloadSamples++
-			downloadSecondsPerByte += 1 / speed
-			if (doubtBaseline.Download || doubtBaseline.DownloadValidated) && downloadSamples >= 3 && doubtBest == incumbent && challenger != "" {
-				s.evaluateDoubtDownload(key, domain, doubtBest, proxy.Name(), firstReadLatency.Load(), float64(downloadSamples)/downloadSecondsPerByte, doubtBaseline)
-			}
-		}, feedback: func(speed float64) {
-			s.routeTable.UpdateSpeed(key, domain, proxy.Name(), speed)
-			log.Debugln("[SmartTrace] live-speed key=%s target=%s proxy=%s speed=%.0fB/s", key, domain, proxy.Name(), speed)
-		}}
-		c = live
-	}
-
-	return callback.NewCloseCallbackConn(c, func() {
-		// Close runs before closing the underlying socket, so a read released
-		// by our own close is ignored even if it returns EOF or a reset.
+	return &smartCloseConn{Conn: c, onClose: func() {
+		// Ignore a first read released by our own close.
 		closing.Store(true)
-		if live != nil {
-			live.stop()
-		}
 		firstRead := firstReadLatency.Load()
 		readErr := firstReadErr.Load()
 
-		// Speed is reported from active transfer windows while the connection
-		// is alive. Do not replay tracker peaks or dilute it with an idle tail.
+		// Submit one speed observation per completed connection, using the
+		// existing tracker rather than adding an observer to the relay path.
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if sampled && tracker != nil {
+			info := tracker.Info()
+			speed := info.MaxUploadRate.Load()
+			if download := info.MaxDownloadRate.Load(); download > speed {
+				speed = download
+			}
+			if speed > 0 {
+				s.routeTable.UpdateSpeed(key, domain, proxy.Name(), float64(speed))
+				log.Debugln("[SmartTrace] close-speed key=%s target=%s proxy=%s speed=%dB/s", key, domain, proxy.Name(), speed)
+			}
+			// A completed transfer contributes one download observation. Tiny
+			// responses remain unknown; upload speed never validates downloads.
+			if download := info.MaxDownloadRate.Load(); download > 0 && info.DownloadTotal.Load() >= smartDownloadSampleBytes {
+				if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(download), connectionID, true, time.Now()) {
+					log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=download actual=%dB/s", domain, proxy.Name(), download)
+				}
+				// Replace three live windows with a completed transfer of at
+				// least the same minimum byte count before validating a switch.
+				if (doubtBaseline.Download || doubtBaseline.DownloadValidated) && info.DownloadTotal.Load() >= smartDownloadValidationBytes && doubtBest == incumbent && challenger != "" {
+					s.evaluateDoubtDownload(key, domain, doubtBest, proxy.Name(), firstRead, float64(download), doubtBaseline)
+				}
+			}
+
 			// Collect pkg_loss from TCP stats.
 			// Always update when TCP stats are available — even 0% loss
 			// drives the EMA back toward 0, preventing stale loss from
@@ -840,7 +838,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		if tracker != nil && smart.ResponseProbeEligible(metadata, float64(tracker.Info().DownloadTotal.Load())/1024/1024, false) {
 			s.probeAfterClose(metadata, proxy)
 		}
-	})
+	}}
 }
 
 // Explicit cancellation, local socket closure, and group shutdown are lifecycle

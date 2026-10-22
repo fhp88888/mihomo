@@ -604,7 +604,7 @@ func applyEMA(old, new float64, hasSample bool) float64 {
 	if !hasSample {
 		return new
 	}
-	return old*3.0/4.0 + new/4.0
+	return old*4.0/5.0 + new/5.0
 }
 
 func applyEMAInt64(old, new int64, hasSample bool) int64 {
