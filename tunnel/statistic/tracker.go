@@ -22,30 +22,36 @@ type Tracker interface {
 	C.Connection
 }
 
-type timeBucket struct {
-	startMs int64
-	bytes   int64
-}
+const (
+	activityBucketInterval = 100 * time.Millisecond
+	activityBucketMinBytes = 1024
+)
 
-type bucketWindow struct {
-	buckets    []timeBucket
-	interval   int64
-	windowMs   int64
-	mu         sync.Mutex
-	lastSlot   int64
-	cachedRate atomic.Int64
+// activeRate averages qualifying 100ms buckets over the entire connection.
+// Idle time and buckets containing at most 1 KiB never enter either sum.
+// Only the current bucket is retained; completed buckets need no storage.
+type activeRate struct {
+	mu             sync.Mutex
+	start          time.Time
+	lastSlot       int64
+	bucketBytes    int64
+	qualifiedBytes int64
+	activeBuckets  int64
+	published      *atomic.Int64
 }
 
 type TrackerInfo struct {
-	UUID            uuid.UUID    `json:"id"`
-	Metadata        *C.Metadata  `json:"metadata"`
-	UploadTotal     atomic.Int64 `json:"upload"`
-	DownloadTotal   atomic.Int64 `json:"download"`
-	Start           time.Time    `json:"start"`
-	Chain           C.Chain      `json:"chains"`
-	ProviderChain   C.Chain      `json:"providerChains"`
-	Rule            string       `json:"rule"`
-	RulePayload     string       `json:"rulePayload"`
+	UUID          uuid.UUID    `json:"id"`
+	Metadata      *C.Metadata  `json:"metadata"`
+	UploadTotal   atomic.Int64 `json:"upload"`
+	DownloadTotal atomic.Int64 `json:"download"`
+	Start         time.Time    `json:"start"`
+	Chain         C.Chain      `json:"chains"`
+	ProviderChain C.Chain      `json:"providerChains"`
+	Rule          string       `json:"rule"`
+	RulePayload   string       `json:"rulePayload"`
+	// Legacy field/JSON names are retained. Values are lifetime active-bucket
+	// average rates in bytes/s, not peak rates.
 	MaxUploadRate   atomic.Int64 `json:"maxUploadRate"`
 	MaxDownloadRate atomic.Int64 `json:"maxDownloadRate"`
 }
@@ -57,8 +63,8 @@ type tcpTracker struct {
 
 	pushToManager bool `json:"-"`
 
-	uploadBucketWindow   *bucketWindow
-	downloadBucketWindow *bucketWindow
+	uploadRate   *activeRate
+	downloadRate *activeRate
 }
 
 func (tt *tcpTracker) ID() string {
@@ -76,7 +82,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 		tt.manager.PushDownloaded(download)
 	}
 	tt.DownloadTotal.Add(download)
-	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.downloadRate.update(download)
 	return n, err
 }
 
@@ -87,7 +93,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushDownloaded(download)
 	}
 	tt.DownloadTotal.Add(download)
-	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.downloadRate.update(download)
 	return
 }
 
@@ -97,7 +103,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 			tt.manager.PushDownloaded(download)
 		}
 		tt.DownloadTotal.Add(download)
-		tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+		tt.downloadRate.update(download)
 	}}
 }
 
@@ -108,7 +114,7 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 		tt.manager.PushUploaded(upload)
 	}
 	tt.UploadTotal.Add(upload)
-	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
+	tt.uploadRate.update(upload)
 	return n, err
 }
 
@@ -119,7 +125,7 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushUploaded(upload)
 	}
 	tt.UploadTotal.Add(upload)
-	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
+	tt.uploadRate.update(upload)
 	return
 }
 
@@ -129,7 +135,7 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 			tt.manager.PushUploaded(upload)
 		}
 		tt.UploadTotal.Add(upload)
-		tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
+		tt.uploadRate.update(upload)
 	}}
 }
 
@@ -163,10 +169,10 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 			UploadTotal:   atomic.NewInt64(uploadTotal),
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 		},
-		pushToManager:        pushToManager,
-		uploadBucketWindow:   newBucketWindow(10, 100),
-		downloadBucketWindow: newBucketWindow(10, 100),
+		pushToManager: pushToManager,
 	}
+	t.uploadRate = newActiveRate(&t.MaxUploadRate, t.Start)
+	t.downloadRate = newActiveRate(&t.MaxDownloadRate, t.Start)
 
 	if pushToManager {
 		if uploadTotal > 0 {
@@ -193,8 +199,8 @@ type udpTracker struct {
 
 	pushToManager bool `json:"-"`
 
-	uploadBucketWindow   *bucketWindow
-	downloadBucketWindow *bucketWindow
+	uploadRate   *activeRate
+	downloadRate *activeRate
 }
 
 func (ut *udpTracker) ID() string {
@@ -212,7 +218,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 		ut.manager.PushDownloaded(download)
 	}
 	ut.DownloadTotal.Add(download)
-	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
+	ut.downloadRate.update(download)
 	return n, addr, err
 }
 
@@ -223,7 +229,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 		ut.manager.PushDownloaded(download)
 	}
 	ut.DownloadTotal.Add(download)
-	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
+	ut.downloadRate.update(download)
 	return
 }
 
@@ -234,7 +240,7 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 		ut.manager.PushUploaded(upload)
 	}
 	ut.UploadTotal.Add(upload)
-	ut.TrackerInfo.MaxUploadRate.Store(ut.uploadBucketWindow.updateMaxRate(upload))
+	ut.uploadRate.update(upload)
 	return n, err
 }
 
@@ -268,10 +274,10 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 			UploadTotal:   atomic.NewInt64(uploadTotal),
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 		},
-		pushToManager:        pushToManager,
-		uploadBucketWindow:   newBucketWindow(10, 100),
-		downloadBucketWindow: newBucketWindow(10, 100),
+		pushToManager: pushToManager,
 	}
+	ut.uploadRate = newActiveRate(&ut.MaxUploadRate, ut.Start)
+	ut.downloadRate = newActiveRate(&ut.MaxDownloadRate, ut.Start)
 
 	if pushToManager {
 		if uploadTotal > 0 {
@@ -291,49 +297,38 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 	return ut
 }
 
-func newBucketWindow(bucketCount int, intervalMs int64) *bucketWindow {
-	return &bucketWindow{
-		buckets:  make([]timeBucket, bucketCount),
-		interval: intervalMs,
-		windowMs: intervalMs * int64(bucketCount),
-	}
+func newActiveRate(published *atomic.Int64, start time.Time) *activeRate {
+	return &activeRate{start: start, lastSlot: -1, published: published}
 }
 
-func (w *bucketWindow) updateMaxRate(bytes int64) int64 {
+func (r *activeRate) update(bytes int64) {
 	if bytes <= 0 {
-		return w.cachedRate.Load()
+		return
 	}
-	nowMs := time.Now().UnixNano() / 1e6
-	slot := nowMs / w.interval
-	idx := int(slot % int64(len(w.buckets)))
-	bucketStart := slot * w.interval
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Read monotonic time under the lock so concurrent updates cannot process
+	// buckets out of order. Publication is serialized with the accounting too.
+	r.updateLocked(int64(time.Since(r.start)/activityBucketInterval), bytes)
+}
 
-	w.mu.Lock()
-	if w.buckets[idx].startMs != bucketStart {
-		w.buckets[idx].startMs = bucketStart
-		w.buckets[idx].bytes = 0
+func (r *activeRate) updateLocked(slot, bytes int64) {
+	if slot != r.lastSlot {
+		r.lastSlot = slot
+		r.bucketBytes = 0
 	}
-	w.buckets[idx].bytes += bytes
-
-	if slot != w.lastSlot {
-		w.lastSlot = slot
-		windowStart := nowMs - w.windowMs
-		maxRate := int64(0)
-		for _, b := range w.buckets {
-			if b.startMs >= windowStart && b.bytes > 0 {
-				rate := b.bytes * 1000 / w.interval
-				if rate > maxRate {
-					maxRate = rate
-				}
-			}
-		}
-		w.cachedRate.Store(maxRate)
-	} else {
-		if r := w.buckets[idx].bytes * 1000 / w.interval; r > w.cachedRate.Load() {
-			w.cachedRate.Store(r)
-		}
+	previous := r.bucketBytes
+	r.bucketBytes += bytes
+	if previous > activityBucketMinBytes {
+		r.qualifiedBytes += bytes
+	} else if r.bucketBytes > activityBucketMinBytes {
+		r.activeBuckets++
+		// Include the entire bucket, including bytes received before it crossed
+		// the threshold. Count the bucket only once.
+		r.qualifiedBytes += r.bucketBytes
 	}
-	result := w.cachedRate.Load()
-	w.mu.Unlock()
-	return result
+	if r.activeBuckets > 0 {
+		// bytes / (buckets * 0.1 seconds), avoiding overflow from bytes * 10.
+		r.published.Store(int64(float64(r.qualifiedBytes) / float64(r.activeBuckets) * 10))
+	}
 }
