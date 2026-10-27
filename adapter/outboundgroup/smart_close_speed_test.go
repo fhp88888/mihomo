@@ -132,13 +132,17 @@ func TestDownloadDoubtConsumesCompletedConnections(t *testing.T) {
 	}
 }
 
-func TestDownloadPromotionWaitsForCloseAndEnoughDownload(t *testing.T) {
+func TestScorePromotionWaitsForCloseAndUsesRawSpeed(t *testing.T) {
 	for _, size := range []int64{smartDownloadSampleBytes, smartDownloadValidationBytes} {
 		rt := smart.NewRouteTable(10)
 		s := &Smart{routeTable: rt, sampleRate: 1}
 		m := &C.Metadata{Host: "speed.example.com"}
 		key, domain := routeKey(m), routeDomain(m)
 		rt.SetBestProxy(key, domain, "a")
+		rt.UpdateTTFB(key, domain, "a", 100)
+		rt.UpdateSpeed(key, domain, "a", 1000000)
+		rt.UpdateTTFB(key, domain, "b", 100)
+		rt.UpdateSpeed(key, domain, "b", 1)
 		now := time.Now()
 		for i := uint64(1); i <= 3; i++ {
 			rt.ObserveDoubt(key, domain, "a", 1000000, i, true, now)
@@ -156,10 +160,7 @@ func TestDownloadPromotionWaitsForCloseAndEnoughDownload(t *testing.T) {
 			t.Fatal("promoted before transfer closed")
 		}
 		_ = tracker.Close()
-		want := "a"
-		if size >= smartDownloadValidationBytes {
-			want = "b"
-		}
+		want := "b" // Score replaces the old download-size promotion gate.
 		if best, _ := rt.GetBestProxy(key, domain); best != want {
 			t.Fatalf("download bytes=%d: best=%s want=%s", size, best, want)
 		}

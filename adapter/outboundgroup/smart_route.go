@@ -708,7 +708,6 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	sampled := s.sampleConnection() || challenger != ""
 	connectionID := uint64(smartDoubtConnectionID.Add(1))
 	doubtBaseline := s.routeTable.CurrentDoubt(key, domain, time.Now())
-	doubtBest, _ := s.routeTable.GetBestProxy(key, domain)
 	start := time.Now()
 	var firstReadErr atomic.TypedValue[error]
 	var firstReadLatency atomic.Int64
@@ -767,10 +766,10 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			}
 			s.routeTable.UpdateTTFB(key, domain, proxy.Name(), ttfb)
 		}
-		if doubtBaseline.Active() && proxy.Name() != doubtBest && doubtBest == incumbent && challenger != "" {
-			s.evaluateDoubtTTFB(key, domain, doubtBest, proxy.Name(), ttfb, doubtBaseline)
-		} else {
-			s.recordExplorationOutcome(key, domain, proxy.Name(), incumbent, challenger, ttfb, baseline, baselineOK)
+		// Keep exploration cost learning, but decide promotion from the completed
+		// connection's raw measurements rather than this first-read threshold.
+		if baselineOK {
+			s.routeTable.UpdateExplorationRegret(key, domain, challenger, float64(ttfb)-baseline.Mean)
 		}
 		if refreshAfterSample {
 			// A stale-route recheck has completed even if its candidate did not
@@ -791,6 +790,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 
 		// Submit one speed observation per completed connection, using the
 		// existing tracker rather than adding an observer to the relay path.
+		scoreSample := smart.ConnectionScoreSample{TTFB: firstRead}
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if sampled && tracker != nil {
 			info := tracker.Info()
@@ -798,6 +798,8 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			if download := info.MaxDownloadRate.Load(); download > speed {
 				speed = download
 			}
+			scoreSample.Speed = float64(speed)
+			scoreSample.HasSpeed = speed > 0
 			if speed > 0 {
 				s.routeTable.UpdateSpeed(key, domain, proxy.Name(), float64(speed))
 				log.Debugln("[SmartTrace] close-speed key=%s target=%s proxy=%s speed=%dB/s", key, domain, proxy.Name(), speed)
@@ -808,11 +810,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 				if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(download), connectionID, true, time.Now()) {
 					log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=download actual=%dB/s", domain, proxy.Name(), download)
 				}
-				// Replace three live windows with a completed transfer of at
-				// least the same minimum byte count before validating a switch.
-				if (doubtBaseline.Download || doubtBaseline.DownloadValidated) && info.DownloadTotal.Load() >= smartDownloadValidationBytes && doubtBest == incumbent && challenger != "" {
-					s.evaluateDoubtDownload(key, domain, doubtBest, proxy.Name(), firstRead, float64(download), doubtBaseline)
-				}
+
 			}
 
 			// Collect pkg_loss from TCP stats.
@@ -823,9 +821,15 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 				stats := tcpstats.GetTCPStats(trackerConn)
 				if stats != nil {
 					lossRate := stats.LossRate()
+					scoreSample.PkgLoss, scoreSample.HasPkgLoss = lossRate, true
 					s.routeTable.UpdatePkgLoss(key, domain, proxy.Name(), lossRate)
 				}
 			}
+		}
+
+		if sampled && challenger != "" && incumbent != "" && proxy.Name() != incumbent && (s.ctx == nil || s.ctx.Err() == nil) {
+			candidateScore, bestScore, promoted := s.routeTable.PromoteConnectionScore(key, domain, incumbent, proxy.Name(), doubtBaseline.Generation, scoreSample)
+			log.Infoln("[SmartScore] target=%s challenger=%s incumbent=%s ttfb=%d speed=%.0f has_speed=%t has_loss=%t candidate_score=%.6f best_score=%.6f promoted=%t", domain, proxy.Name(), incumbent, firstRead, scoreSample.Speed, scoreSample.HasSpeed, scoreSample.HasPkgLoss, candidateScore, bestScore, promoted)
 		}
 
 		// A terminal first read has already been classified above. Only a
