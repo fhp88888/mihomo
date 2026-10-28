@@ -76,6 +76,7 @@ type Smart struct {
 	explorationRoutes map[explorationRouteKey]*businessExplorationState
 	doubtTrials       []time.Time // group-wide business exploration budget
 	priorModel        smartPriorModel
+	trace             smartTraceWindow
 }
 
 func getConfigFilename() string {
@@ -298,11 +299,18 @@ func (s *Smart) InitSmart() {
 	s.startTimedTask(10*time.Minute, cleanupInterval, "Group orphaned nodes clean up", s.cleanupOrphanedNodeCache, false)
 	s.startTimedTask(1*time.Minute, 1*time.Minute, "Proxy aggregation", s.aggregateProxies, false)
 	s.startTimedTask(1*time.Minute, 1*time.Minute, "Host response recovery", s.checkHostStatus, false)
+	s.startTimedTask(smartTraceInterval, smartTraceInterval, "Trace summary", s.logTraceSummary, false)
 }
 
 // ── Public proxy methods ────────────────────────────────────
 
-func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (conn C.Conn, err error) {
+	s.trace.update(func(data *smartTraceSummary) { data.connections++ })
+	defer func() {
+		if err != nil && !s.ignoreFirstReadFailure(err) {
+			s.trace.update(func(data *smartTraceSummary) { data.failures++ })
+		}
+	}()
 	if metadata.SmartTarget == "" {
 		metadata.SmartTarget = smart.GetEffectiveTarget(metadata.Host, metadata.DstIP.String())
 	}

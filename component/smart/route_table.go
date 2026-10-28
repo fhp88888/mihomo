@@ -617,15 +617,20 @@ func applyEMAInt64(old, new int64, hasSample bool) int64 {
 // failedCount, jitter) apply identically.
 func calculateScore(responseTime int64, speed float64, pkgLoss float64, failedCount float64, jitter float64) float64 {
 	score := 0.0
+	// Response Time
 	if responseTime > 0 {
 		score = 100.0 / (math.Max(float64(responseTime), 50.0) +
 			math.Max(jitter, 10.0))
 	}
+	// Speed
 	if speed > 0 {
-		// Normalize bytes/s to MiB/s before applying the logarithmic speed term.
-		score += math.Log1p(speed / 1024.0 / 1024.0)
+		// x is speed in MiB/s. Expm1 evaluates 1-exp(-0.5*x) accurately
+		// even for small positive speeds; the contribution saturates at 1.
+		score += -2.0*math.Expm1(-0.5 * speed / 1024.0 / 1024.0)
 	}
+	// Packet Loss
 	score = score * (1 - math.Pow(pkgLoss, 0.7))
+	// Failed Panalty
 	if failedCount > 0 {
 		score *= math.Pow(0.8, failedCount)
 	}

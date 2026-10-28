@@ -92,6 +92,17 @@ func TestSmartFirstReadClassifiesDataFailuresAndCancellation(t *testing.T) {
 						}
 						_ = conn.Close()
 						_ = conn.Close()
+						trace := s.trace.take()
+						wantFailures, wantTTFB := uint64(0), 0
+						if tc.penalty > 0 {
+							wantFailures = 1
+						}
+						if tc.n > 0 {
+							wantTTFB = 1
+						}
+						if trace.failures != wantFailures || len(trace.ttfbMS) != wantTTFB {
+							t.Fatalf("summary failures=%d TTFB samples=%d", trace.failures, len(trace.ttfbMS))
+						}
 						if got := rt.ProxyFailedCount(key, domain, "p"); math.Abs(got-tc.penalty) > 1e-9 {
 							t.Fatalf("close double-counted penalty: %v", got)
 						}
