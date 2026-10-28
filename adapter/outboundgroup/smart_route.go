@@ -740,6 +740,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 				penalty = 0.4
 			}
 			s.routeTable.MarkFailed(key, proxy.Name(), domain, penalty)
+			s.trace.update(func(data *smartTraceSummary) { data.failures++ })
 			log.Debugln("[Smart] first-read-failed key=%s target=%s proxy=%s elapsed=%dms penalty=%.1f err=%v",
 				key, domain, proxy.Name(), connectTime+time.Since(start).Milliseconds(), penalty, err)
 			return
@@ -752,6 +753,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			ttfb = 1
 		}
 		firstReadLatency.Store(ttfb)
+		s.trace.update(func(data *smartTraceSummary) { data.ttfbMS = append(data.ttfbMS, ttfb) })
 		baseline, baselineOK := s.explorationBaseline(key, domain, incumbent, challenger)
 		if sampled && priorOK {
 			if priorContextOK {
@@ -762,6 +764,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		}
 		if sampled {
 			if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(ttfb), connectionID, false, time.Now()) {
+				s.trace.update(func(data *smartTraceSummary) { data.doubt++ })
 				log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=ttfb actual=%dms", domain, proxy.Name(), ttfb)
 			}
 			s.routeTable.UpdateTTFB(key, domain, proxy.Name(), ttfb)
@@ -792,12 +795,22 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		// existing tracker rather than adding an observer to the relay path.
 		scoreSample := smart.ConnectionScoreSample{TTFB: firstRead}
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
-		if sampled && tracker != nil {
+		var speed int64
+		// Summary metrics observe every served connection, independently of the
+		// routing sample rate. Keep the same max(upload, download) speed unit
+		// used for scoring, without borrowing the proxy's EMA.
+		if tracker != nil {
 			info := tracker.Info()
-			speed := info.MaxUploadRate.Load()
+			speed = info.MaxUploadRate.Load()
 			if download := info.MaxDownloadRate.Load(); download > speed {
 				speed = download
 			}
+			if speed > 0 {
+				s.trace.update(func(data *smartTraceSummary) { data.speedBPS = append(data.speedBPS, speed) })
+			}
+		}
+		if sampled && tracker != nil {
+			info := tracker.Info()
 			scoreSample.Speed = float64(speed)
 			scoreSample.HasSpeed = speed > 0
 			if speed > 0 {
@@ -808,6 +821,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			// responses remain unknown; upload speed never validates downloads.
 			if download := info.MaxDownloadRate.Load(); download > 0 && info.DownloadTotal.Load() >= smartDownloadSampleBytes {
 				if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(download), connectionID, true, time.Now()) {
+					s.trace.update(func(data *smartTraceSummary) { data.doubt++ })
 					log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=download actual=%dB/s", domain, proxy.Name(), download)
 				}
 
@@ -835,6 +849,9 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		// A terminal first read has already been classified above. Only a
 		// handshake-write failure without a first read remains to classify.
 		if !firstReadObserved.Load() && !s.ignoreFirstReadFailure(readErr) {
+			if readErr != nil {
+				s.trace.update(func(data *smartTraceSummary) { data.failures++ })
+			}
 			s.checkResetByPeer(key, domain, proxy.Name(), readErr)
 			s.checkEarlyDeath(key, domain, proxy.Name(), readErr, firstRead, tracker)
 		}

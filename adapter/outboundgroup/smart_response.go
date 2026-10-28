@@ -44,6 +44,7 @@ func (s *Smart) applyNodeAnswer(metadata *C.Metadata, node string, verdict smart
 		}
 	case smart.VerdictRecord:
 		s.markNodeFailure(metadata, node, true, true, blockCodeAnswer, verdict.TTL)
+		s.trace.update(func(data *smartTraceSummary) { data.avoid++ })
 		if s.exitWatch != nil && smart.RegionEvidence(verdict.Reason) {
 			s.exitWatch.EnsureLoaded(node)
 			s.exitWatch.Note(routeDomain(metadata), node)

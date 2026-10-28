@@ -63,6 +63,10 @@ func TestSmartSpeedUpdatesOnceOnClose(t *testing.T) {
 			if got := recordedSpeed(rt, "p"); got != tc.want {
 				t.Fatalf("speed=%v, want one close update %v", got, tc.want)
 			}
+			data := s.trace.take()
+			if len(data.speedBPS) != 1 || data.speedBPS[0] != 10000 || len(data.ttfbMS) != 1 {
+				t.Fatalf("summary lost an unsampled observation or duplicated close: %+v", data)
+			}
 		})
 	}
 }
@@ -129,6 +133,9 @@ func TestDownloadDoubtConsumesCompletedConnections(t *testing.T) {
 		if got := rt.CurrentDoubt(key, domain, time.Now()).Download; got != (i == 5) {
 			t.Fatalf("connection %d: download doubt=%v", i+1, got)
 		}
+	}
+	if data := s.trace.take(); data.doubt != 1 {
+		t.Fatalf("expected one raised doubt, got %d", data.doubt)
 	}
 }
 
