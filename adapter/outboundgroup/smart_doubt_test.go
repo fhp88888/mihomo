@@ -97,9 +97,10 @@ func TestDoubtGroupBudgetAcrossTargets(t *testing.T) {
 	}
 }
 
-func TestDoubtCandidateCooldownPreservesGlobalCostTier(t *testing.T) {
+func TestDoubtCandidateCooldownPreservesBestTTFBBound(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
+	s.routeTable.UpdateTTFB("k", "d", "a", 60)
 	st := &businessExplorationState{tried: map[string]bool{}, inflight: map[string]int{}, doubtTried: map[string]time.Time{"b": time.Now()}}
 	ps := []C.Proxy{&stubProxy{name: "a", delay: 20}, &stubProxy{name: "b", delay: 25}, &stubProxy{name: "c", delay: 35}, &stubProxy{name: "expensive", delay: 60}}
 	if p := s.selectBusinessDoubtChallenger(st, "k", "d", "a", ps); p == nil || p.Name() != "c" {
@@ -107,7 +108,7 @@ func TestDoubtCandidateCooldownPreservesGlobalCostTier(t *testing.T) {
 	}
 	st.doubtTried["c"] = time.Now()
 	if p := s.selectBusinessDoubtChallenger(st, "k", "d", "a", ps); p != nil {
-		t.Fatal("cooldown enlarged the allowed cost tier")
+		t.Fatal("cooldown bypassed the strict Best TTFB bound")
 	}
 }
 

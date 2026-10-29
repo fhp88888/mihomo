@@ -62,7 +62,16 @@ func explorationURLTestDelay(p C.Proxy, url string) uint16 {
 	return d
 }
 
-// Caller holds explorationMu. Both the URL-test cost tier and original prior veto
+// explorationCostAllowed uses URL-test delay as an empirical lower bound on
+// target TTFB. Without a measured incumbent, leave discovery unrestricted.
+func explorationCostAllowed(delay uint16, best smart.TTFBPrior, hasBest bool) bool {
+	if !hasBest || best.Mean <= 0 {
+		return true
+	}
+	return delay != 65535 && float64(delay) < best.Mean
+}
+
+// Caller holds explorationMu. Both the URL-test lower-bound gate and original prior veto
 // are mandatory. Mature rolls may re-evaluate measured nodes once no new
 // candidate remains; cold-start opportunities always use distinct new nodes.
 func (s *Smart) selectBusinessChallenger(st *businessExplorationState, key, domain, best string, ps []C.Proxy, cold bool) C.Proxy {
@@ -81,7 +90,7 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return explorationURLTestDelay(ordered[i], s.testUrl) < explorationURLTestDelay(ordered[j], s.testUrl)
 	})
-	minimum := uint32(explorationURLTestDelay(ordered[0], s.testUrl))
+	bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
 	tested := []C.Proxy{}
 	untried := []C.Proxy{}
 	for _, p := range ordered {
@@ -91,12 +100,12 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 				continue
 			}
 		}
-		costOK := uint32(explorationURLTestDelay(p, s.testUrl)) <= 2*minimum
+		costOK := explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestPrior, hasBestPrior)
 		if name == best || st.inflight[name] > 0 || !p.AliveForTestUrl(s.testUrl) || s.routeTable.ProxyFailedCount(key, domain, name) > 0 {
 			continue
 		}
 		priorOK := s.explorationWorthRisk(key, domain, best, name)
-		log.Debugln("[SmartExplore] candidate target=%s call=%d proxy=%s delay=%d minimum=%d cost_ok=%t prior_ok=%t", domain, st.calls, name, explorationURLTestDelay(p, s.testUrl), minimum, costOK, priorOK)
+		log.Debugln("[SmartExplore] candidate target=%s call=%d proxy=%s delay=%d best_ttfb=%.0f has_best_ttfb=%t cost_ok=%t prior_ok=%t", domain, st.calls, name, explorationURLTestDelay(p, s.testUrl), bestPrior.Mean, hasBestPrior, costOK, priorOK)
 		if !costOK || !priorOK {
 			continue
 		}
@@ -248,16 +257,11 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 			remaining = 12
 		}
 		remaining -= s.routeTable.RouteTTFBProxyCount(key, domain)
-		minimum := uint32(65535)
-		for _, p := range healthy {
-			if d := uint32(explorationURLTestDelay(p, s.testUrl)); d < minimum {
-				minimum = d
-			}
-		}
+		bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
 		eligible := 0
 		for _, p := range healthy {
 			name := p.Name()
-			if name != best && !st.tried[name] && st.inflight[name] == 0 && !s.routeTable.ProxyHasTTFBSample(key, domain, name) && s.routeTable.ProxyFailedCount(key, domain, name) == 0 && uint32(explorationURLTestDelay(p, s.testUrl)) <= 2*minimum && s.explorationWorthRisk(key, domain, best, name) {
+			if name != best && !st.tried[name] && st.inflight[name] == 0 && !s.routeTable.ProxyHasTTFBSample(key, domain, name) && s.routeTable.ProxyFailedCount(key, domain, name) == 0 && explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestPrior, hasBestPrior) && s.explorationWorthRisk(key, domain, best, name) {
 				eligible++
 			}
 		}

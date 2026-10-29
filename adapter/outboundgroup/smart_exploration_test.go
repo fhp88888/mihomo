@@ -22,7 +22,7 @@ func TestBusinessExplorationCandidateRequiresCostAndOriginalPrior(t *testing.T) 
 	s.routeTable.UpdateTTFB(key, domain, "a", 200)
 	s.routeTable.UpdateTTFB("TARGET:cdn.example.test", "cdn.example.test", "b", 1000)
 	st := &businessExplorationState{calls: 2, tried: map[string]bool{}, inflight: map[string]int{}}
-	ps := []C.Proxy{&stubProxy{name: "a", delay: 20}, &stubProxy{name: "b", delay: 25}, &stubProxy{name: "c", delay: 35}, &stubProxy{name: "slow", delay: 100}}
+	ps := []C.Proxy{&stubProxy{name: "a", delay: 20}, &stubProxy{name: "b", delay: 25}, &stubProxy{name: "c", delay: 35}, &stubProxy{name: "slow", delay: 200}}
 	if s.explorationWorthRisk(key, domain, "a", "b") {
 		t.Fatal("fixture must activate original prior veto")
 	}
@@ -111,7 +111,7 @@ func TestBusinessExplorationConcurrentTrialReservations(t *testing.T) {
 func TestBusinessExplorationNoCandidatePreservesBudgetAndScorePath(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
-	ps := []C.Proxy{&stubProxy{name: "a", delay: 20, dial: businessExplorationStubDial}, &stubProxy{name: "slow", delay: 100, dial: businessExplorationStubDial}}
+	ps := []C.Proxy{&stubProxy{name: "a", delay: 20, dial: businessExplorationStubDial}, &stubProxy{name: "slow", delay: 200, dial: businessExplorationStubDial}}
 	s.routeTable.UpdateTTFB("k", "d", "a", 200)
 	s.routeTable.SetBestProxyAndTCPProbed("k", "d", "a")
 	m := &C.Metadata{Host: "d", NetWork: C.TCP}
@@ -326,6 +326,41 @@ func TestSmartExploration_SharedFailuresPreserveExistingAllowPaths(t *testing.T)
 	for _, proxy := range []string{"low-damage", "failure-only", "unknown"} {
 		if !s.explorationWorthRisk(key, domain, "best", proxy) {
 			t.Fatalf("existing allow path changed for %s", proxy)
+		}
+	}
+}
+
+func TestExplorationCostUsesBestTTFB(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		delay         uint16
+		mean          float64
+		hasBest, want bool
+	}{
+		{"below", 199, 200, true, true},
+		{"equal", 200, 200, true, false},
+		{"above", 201, 200, true, false},
+		{"unknown-delay", 65535, 70000, true, false},
+		{"no-best", 300, 0, false, true},
+		{"no-valid-ttfb", 300, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := explorationCostAllowed(tc.delay, smart.TTFBPrior{Mean: tc.mean}, tc.hasBest); got != tc.want {
+				t.Fatalf("allowed=%t want=%t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBusinessExplorationCostNotLimitedByFastestURLTest(t *testing.T) {
+	s := businessExplorationTestSmart()
+	defer s.raceCoordinator.Close()
+	s.routeTable.UpdateTTFB("k", "d", "best", 200)
+	st := &businessExplorationState{tried: map[string]bool{}, inflight: map[string]int{}}
+	ps := []C.Proxy{&stubProxy{name: "best", delay: 20}, &stubProxy{name: "candidate", delay: 150}}
+	for _, cold := range []bool{true, false} {
+		if p := s.selectBusinessChallenger(st, "k", "d", "best", ps, cold); p == nil || p.Name() != "candidate" {
+			t.Fatalf("cold=%t: candidate below Best TTFB should pass even beyond 2x fastest", cold)
 		}
 	}
 }

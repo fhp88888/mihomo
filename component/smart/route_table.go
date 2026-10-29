@@ -625,8 +625,8 @@ func calculateScore(responseTime int64, speed float64, pkgLoss float64, failedCo
 	// Speed
 	if speed > 0 {
 		// x is speed in MiB/s. Expm1 evaluates 1-exp(-0.5*x) accurately
-		// even for small positive speeds; the contribution saturates at 1.
-		score += -2.0*math.Expm1(-0.5 * speed / 1024.0 / 1024.0)
+		// even for small positive speeds; twice this value saturates at 2.
+		score += -2.0 * math.Expm1(-0.5*speed/1024.0/1024.0)
 	}
 	// Packet Loss
 	score = score * (1 - math.Pow(pkgLoss, 0.7))
