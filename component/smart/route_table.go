@@ -599,12 +599,20 @@ func (rt *RouteTable) getOrCreateCell(dc *domainCell, proxy string) *proxyCell {
 	return cell
 }
 
-// applyEMA applies an exponential moving average weighted 3:1 toward the old value.
+// applyEMA weights the old value and the new sample 4:1.
 func applyEMA(old, new float64, hasSample bool) float64 {
 	if !hasSample {
 		return new
 	}
 	return old*4.0/5.0 + new/5.0
+}
+
+// Challenger feedback adapts faster without discarding prior observations.
+func applyObservationEMA(old, sample float64, hasSample, exploration bool) float64 {
+	if exploration && hasSample {
+		return old*2.0/3.0 + sample/3.0
+	}
+	return applyEMA(old, sample, hasSample)
 }
 
 func applyEMAInt64(old, new int64, hasSample bool) int64 {
@@ -1170,13 +1178,22 @@ func (rt *RouteTable) ProxyTTFBPrior(key, domain, proxy string) (TTFBPrior, bool
 // same sample: the absolute deviation of this sample from the previous TTFB
 // EMA, smoothed with EMA.
 func (rt *RouteTable) UpdateTTFB(key, domain, proxy string, ttfb int64) {
+	rt.updateTTFB(key, domain, proxy, ttfb, false)
+}
+
+// UpdateExplorationTTFB weights challenger observations 2:1 toward history.
+func (rt *RouteTable) UpdateExplorationTTFB(key, domain, proxy string, ttfb int64) {
+	rt.updateTTFB(key, domain, proxy, ttfb, true)
+}
+
+func (rt *RouteTable) updateTTFB(key, domain, proxy string, ttfb int64, exploration bool) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	row := rt.getOrCreateRow(key)
 	dc := rt.getOrCreateDomainCell(row, domain)
 	cell := rt.getOrCreateCell(dc, proxy)
 	oldTTFB := cell.TTFB
-	cell.TTFB = applyEMAInt64(cell.TTFB, ttfb, cell.HasTTFBSample)
+	cell.TTFB = int64(applyObservationEMA(float64(cell.TTFB), float64(ttfb), cell.HasTTFBSample, exploration))
 	cell.HasTTFBSample = true
 	cell.ttfbObservedAt = time.Now()
 
@@ -1187,7 +1204,7 @@ func (rt *RouteTable) UpdateTTFB(key, domain, proxy string, ttfb int64) {
 		if deviation < 0 {
 			deviation = -deviation
 		}
-		cell.Jitter = applyEMA(cell.Jitter, deviation, cell.HasJitterSample)
+		cell.Jitter = applyObservationEMA(cell.Jitter, deviation, cell.HasJitterSample, exploration)
 		cell.HasJitterSample = true
 	}
 
@@ -1199,12 +1216,21 @@ func (rt *RouteTable) UpdateTTFB(key, domain, proxy string, ttfb int64) {
 
 // UpdatePkgLoss updates the EMA packet loss for a (key, domain, proxy) triple.
 func (rt *RouteTable) UpdatePkgLoss(key, domain, proxy string, loss float64) {
+	rt.updatePkgLoss(key, domain, proxy, loss, false)
+}
+
+// UpdateExplorationPkgLoss weights challenger observations 2:1 toward history.
+func (rt *RouteTable) UpdateExplorationPkgLoss(key, domain, proxy string, loss float64) {
+	rt.updatePkgLoss(key, domain, proxy, loss, true)
+}
+
+func (rt *RouteTable) updatePkgLoss(key, domain, proxy string, loss float64, exploration bool) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	row := rt.getOrCreateRow(key)
 	dc := rt.getOrCreateDomainCell(row, domain)
 	cell := rt.getOrCreateCell(dc, proxy)
-	cell.PkgLoss = applyEMA(float64(cell.PkgLoss), loss, cell.HasPkgLossSample)
+	cell.PkgLoss = applyObservationEMA(cell.PkgLoss, loss, cell.HasPkgLossSample, exploration)
 	cell.HasPkgLossSample = true
 	cell.Dirty = true
 	rt.touchDomainLRU(row, domain)
@@ -1214,12 +1240,21 @@ func (rt *RouteTable) UpdatePkgLoss(key, domain, proxy string, loss float64) {
 
 // UpdateSpeed updates the EMA speed for a (key, domain, proxy) triple.
 func (rt *RouteTable) UpdateSpeed(key, domain, proxy string, speed float64) {
+	rt.updateSpeed(key, domain, proxy, speed, false)
+}
+
+// UpdateExplorationSpeed weights challenger observations 2:1 toward history.
+func (rt *RouteTable) UpdateExplorationSpeed(key, domain, proxy string, speed float64) {
+	rt.updateSpeed(key, domain, proxy, speed, true)
+}
+
+func (rt *RouteTable) updateSpeed(key, domain, proxy string, speed float64, exploration bool) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	row := rt.getOrCreateRow(key)
 	dc := rt.getOrCreateDomainCell(row, domain)
 	cell := rt.getOrCreateCell(dc, proxy)
-	cell.Speed = applyEMA(float64(cell.Speed), speed, cell.HasSpeedSample)
+	cell.Speed = applyObservationEMA(cell.Speed, speed, cell.HasSpeedSample, exploration)
 	cell.HasSpeedSample = true
 	cell.Dirty = true
 	rt.touchDomainLRU(row, domain)

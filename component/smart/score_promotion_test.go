@@ -4,25 +4,24 @@ import "testing"
 
 func TestConnectionScorePromotion(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		raw      int64
-		speed    float64
-		hasSpeed bool
-		want     bool
+		name           string
+		history, raw   int64
+		speed          float64
+		hasSpeed, want bool
 	}{
-		{"raw beats poor EMA", 100, 0, false, true},
-		{"raw loses despite good speed history", 300, 0, false, false},
-		{"equal retains incumbent", 200, 0, false, false},
-		{"less than five percent retains incumbent", 191, 0, false, false},
-		{"exactly five percent retains incumbent", 190, 0, false, false},
-		{"over five percent promotes without 35ms gain", 189, 0, false, true},
-		{"raw throughput outweighs slower first byte", 300, 10 * 1024 * 1024, true, true},
-		{"failed first read cannot promote", 0, 10 * 1024 * 1024, true, false},
+		{"fast raw cannot bypass poor history", 1000, 100, 0, false, false},
+		{"historical gain promotes despite slower raw", 100, 300, 0, false, true},
+		{"equal retains incumbent", 200, 100, 0, false, false},
+		{"less than five percent retains incumbent", 191, 100, 0, false, false},
+		{"exactly five percent retains incumbent", 190, 100, 0, false, false},
+		{"over five percent promotes", 189, 300, 0, false, true},
+		{"historical throughput outweighs slower first byte", 300, 300, 10 * 1024 * 1024, true, true},
+		{"failed first read cannot promote", 100, 0, 10 * 1024 * 1024, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := NewRouteTable(10)
 			rt.UpdateTTFB("k", "d", "a", 200)
-			rt.UpdateTTFB("k", "d", "b", 1000)
+			rt.UpdateTTFB("k", "d", "b", tc.history)
 			rt.UpdateSpeed("k", "d", "a", 1024*1024)
 			rt.UpdateSpeed("k", "d", "b", 100*1024*1024)
 			rt.SetBestProxy("k", "d", "a")
@@ -46,5 +45,42 @@ func TestConnectionScoreRejectsStaleGeneration(t *testing.T) {
 	_, _, got := rt.PromoteConnectionScore("k", "d", "a", "b", generation, ConnectionScoreSample{TTFB: 50})
 	if got {
 		t.Fatal("late ABA result promoted")
+	}
+}
+
+func TestExplorationEMAAndHistoricalPromotion(t *testing.T) {
+	rt := NewRouteTable(10)
+	rt.UpdateTTFB("k", "d", "a", 200)
+	rt.UpdateTTFB("k", "d", "b", 400)
+	rt.UpdateSpeed("k", "d", "b", 900)
+	rt.UpdatePkgLoss("k", "d", "b", .3)
+	rt.SetBestProxy("k", "d", "a")
+	generation := rt.rows["k"].domainTable["d"].bestGeneration
+	rt.UpdateExplorationTTFB("k", "d", "b", 100)
+	rt.UpdateExplorationSpeed("k", "d", "b", 300)
+	rt.UpdateExplorationPkgLoss("k", "d", "b", 0)
+	b := rt.rows["k"].domainTable["d"].proxies["b"]
+	if b.TTFB != 300 || b.Speed != 700 || b.PkgLoss < .199999 || b.PkgLoss > .200001 {
+		t.Fatalf("unexpected challenger EMA: %+v", b)
+	}
+	if _, _, promoted := rt.PromoteConnectionScore("k", "d", "a", "b", generation, ConnectionScoreSample{TTFB: 100}); promoted {
+		t.Fatal("single fast raw sample bypassed historical comparison")
+	}
+	for i := 0; i < 20; i++ {
+		rt.UpdateExplorationTTFB("k", "d", "b", 100)
+	}
+	if _, _, promoted := rt.PromoteConnectionScore("k", "d", "a", "b", generation, ConnectionScoreSample{TTFB: 100}); !promoted {
+		t.Fatal("sustained improvement did not promote")
+	}
+}
+func TestObservationEMAWeights(t *testing.T) {
+	if got := applyObservationEMA(300, 0, true, false); got != 240 {
+		t.Fatalf("normal=%v", got)
+	}
+	if got := applyObservationEMA(300, 0, true, true); got != 200 {
+		t.Fatalf("exploration=%v", got)
+	}
+	if got := applyObservationEMA(300, 90, false, true); got != 90 {
+		t.Fatalf("first=%v", got)
 	}
 }
