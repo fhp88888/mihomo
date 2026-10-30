@@ -4,16 +4,15 @@ import "math"
 
 const scorePromotionRatio = 1.05
 
-// ConnectionScoreSample contains only observations of the served connection.
-// Missing dimensions are omitted on both sides, never borrowed from the
-// challenger's EMA. Jitter and reliability remain historical quantities.
+// ConnectionScoreSample identifies valid observations of the served connection.
+// Missing dimensions are omitted on both sides of the historical comparison.
 type ConnectionScoreSample struct {
 	TTFB                 int64
 	Speed, PkgLoss       float64
 	HasSpeed, HasPkgLoss bool
 }
 
-// PromoteConnectionScore compares a raw challenger sample with incumbent EMA
+// PromoteConnectionScore compares updated challenger EMA with incumbent EMA
 // under one lock, including generation validation to reject late/ABA feedback.
 // Require strictly more than 5% score gain; no separate TTFB gain is required.
 func (rt *RouteTable) PromoteConnectionScore(key, domain, incumbent, challenger string, generation uint64, sample ConnectionScoreSample) (float64, float64, bool) {
@@ -31,17 +30,17 @@ func (rt *RouteTable) PromoteConnectionScore(key, domain, incumbent, challenger 
 		return 0, 0, false
 	}
 	best, candidate := dc.proxies[incumbent], dc.proxies[challenger]
-	if best == nil || candidate == nil || !best.HasTTFBSample {
+	if best == nil || candidate == nil || !best.HasTTFBSample || !candidate.HasTTFBSample {
 		return 0, 0, false
 	}
 	var candidateSpeed, bestSpeed, candidateLoss, bestLoss float64
-	if sample.HasSpeed && best.HasSpeedSample {
-		candidateSpeed, bestSpeed = sample.Speed, best.Speed
+	if sample.HasSpeed && best.HasSpeedSample && candidate.HasSpeedSample {
+		candidateSpeed, bestSpeed = candidate.Speed, best.Speed
 	}
-	if sample.HasPkgLoss && best.HasPkgLossSample {
-		candidateLoss, bestLoss = sample.PkgLoss, best.PkgLoss
+	if sample.HasPkgLoss && best.HasPkgLossSample && candidate.HasPkgLossSample {
+		candidateLoss, bestLoss = candidate.PkgLoss, best.PkgLoss
 	}
-	candidateScore := calculateScore(sample.TTFB, candidateSpeed, candidateLoss, candidate.FailedCount, candidate.Jitter)
+	candidateScore := calculateScore(candidate.TTFB, candidateSpeed, candidateLoss, candidate.FailedCount, candidate.Jitter)
 	bestScore := calculateScore(best.TTFB, bestSpeed, bestLoss, best.FailedCount, best.Jitter)
 	if candidateScore <= scorePromotionRatio*bestScore {
 		return candidateScore, bestScore, false

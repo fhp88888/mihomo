@@ -29,7 +29,7 @@ func TestSmartSpeedUpdatesOnceOnClose(t *testing.T) {
 	}{
 		{"sampled", 1, false, 2800},
 		{"not-sampled", math.SmallestNonzeroFloat64, false, 1000},
-		{"forced-trial", math.SmallestNonzeroFloat64, true, 2800},
+		{"forced-trial", math.SmallestNonzeroFloat64, true, 4000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := smart.NewRouteTable(10)
@@ -139,7 +139,7 @@ func TestDownloadDoubtConsumesCompletedConnections(t *testing.T) {
 	}
 }
 
-func TestScorePromotionWaitsForCloseAndUsesRawSpeed(t *testing.T) {
+func TestScorePromotionWaitsForCloseAndUsesExplorationEMA(t *testing.T) {
 	for _, size := range []int64{smartDownloadSampleBytes, smartDownloadValidationBytes} {
 		rt := smart.NewRouteTable(10)
 		s := &Smart{routeTable: rt, sampleRate: 1}
