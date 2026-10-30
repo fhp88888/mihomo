@@ -75,6 +75,7 @@ type Smart struct {
 	explorationMu     sync.Mutex
 	explorationRoutes map[explorationRouteKey]*businessExplorationState
 	doubtTrials       []time.Time // group-wide business exploration budget
+	failureTracker    smartFailureTracker
 	priorModel        smartPriorModel
 	trace             smartTraceWindow
 }
@@ -546,6 +547,10 @@ func (s *Smart) Close() error {
 	if s.raceCoordinator != nil {
 		s.raceCoordinator.Close()
 	}
+
+	s.failureTracker.mu.Lock()
+	s.failureTracker.pending = nil
+	s.failureTracker.mu.Unlock()
 
 	// Final persistence: snapshot remaining dirty cells and force-write
 	// the global queue so that small route tables (< batch threshold)

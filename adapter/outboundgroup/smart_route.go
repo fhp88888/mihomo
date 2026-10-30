@@ -332,7 +332,7 @@ func (s *Smart) raceAndWrapPolicy(ctx context.Context, metadata *C.Metadata, key
 	ordered []C.Proxy, firstStagger time.Duration, wg *sync.WaitGroup, bestName, challenger string, refreshAfterSample bool) (C.Conn, error) {
 	winner, conn, connectTime, err := raceStaggered(ctx, ordered, wg, firstStagger,
 		// Race dials go through dialTCP, which records a genuine dial failure
-		// as MarkFailed.
+		// as pending evidence.
 		func(dialCtx context.Context, proxy C.Proxy) (C.Conn, int64, error) {
 			return s.dialTCP(dialCtx, proxy, metadata, key)
 		},
@@ -341,7 +341,7 @@ func (s *Smart) raceAndWrapPolicy(ctx context.Context, metadata *C.Metadata, key
 		func(proxyName string, connectTime int64) {
 			s.routeTable.UpdateLatency(key, domain, proxyName, connectTime)
 		},
-		// onFail: dialTCP already handles MarkFailed for genuine failures, so
+		// onFail: dialTCP already handles pending failure evidence, so
 		// the race has nothing to add for failures.
 		nil,
 		// onWinner: normal recovery races can promote their dial winner. A stale
@@ -553,7 +553,7 @@ func raceStaggered(ctx context.Context, ordered []C.Proxy, wg *sync.WaitGroup,
 	return nil, nil, 0, nil
 }
 
-// dialTCP dials a known proxy and records a genuine dial failure.
+// dialTCP dials a known proxy and holds a dial failure for confirmation by a later different-node success.
 func (s *Smart) dialTCP(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, key string) (C.Conn, int64, error) {
 	dialCtx, timer := dialer.WithConnTimer(ctx)
 	start := time.Now()
@@ -570,10 +570,12 @@ func (s *Smart) dialTCP(ctx context.Context, proxy C.Proxy, metadata *C.Metadata
 		log.Debugln("[Smart] route key=%s dial %s failed after %dms: %v",
 			key, proxy.Name(), connectTime, err)
 		if !tunnel.ShouldStopRetry(err) && !errors.Is(err, context.Canceled) {
-			s.routeTable.MarkFailed(key, proxy.Name(), routeDomain(metadata), 1.0)
+			s.deferFailure(key, routeDomain(metadata), proxy.Name(), false, 1.0)
 		}
 		return nil, connectTime, err
 	}
+
+	s.confirmFailures(proxy.Name())
 
 	// Carry the raw TCP-connect-to-proxy-server duration on the connection so
 	// wrapTCPConn can log it alongside latency and TTFB.
@@ -735,12 +737,12 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		}
 		if n <= 0 {
 			// Failed first reads are reliability evidence, not TTFB samples.
-			// Record immediately; close must not count this failure again.
+			// Hold for confirmation; close must not count this failure again.
 			penalty := 0.8
 			if errors.Is(err, syscall.ECONNRESET) {
 				penalty = 0.4
 			}
-			s.routeTable.MarkFailed(key, proxy.Name(), domain, penalty)
+			s.deferFailure(key, domain, proxy.Name(), false, penalty)
 			s.trace.update(func(data *smartTraceSummary) { data.failures++ })
 			log.Debugln("[Smart] first-read-failed key=%s target=%s proxy=%s elapsed=%dms penalty=%.1f err=%v",
 				key, domain, proxy.Name(), connectTime+time.Since(start).Milliseconds(), penalty, err)
@@ -886,8 +888,8 @@ func (s *Smart) checkResetByPeer(key, domain, proxyName string, readErr error) {
 	if readErr == nil || !errors.Is(readErr, syscall.ECONNRESET) {
 		return
 	}
-	s.routeTable.MarkFailed(key, proxyName, domain, 0.4)
-	log.Debugln("[Smart] RST mark-failed key=%s proxy=%s err=%v", key, proxyName, readErr)
+	s.deferFailure(key, domain, proxyName, false, 0.4)
+	log.Debugln("[Smart] RST pending-failure key=%s proxy=%s err=%v", key, proxyName, readErr)
 }
 
 // checkEarlyDeath penalizes a proxy when a connection failed before its first
@@ -909,8 +911,8 @@ func (s *Smart) checkEarlyDeath(key, domain, proxyName string, readErr error, fi
 			return
 		}
 	}
-	s.routeTable.MarkFailed(key, proxyName, domain, 0.8)
-	log.Debugln("[Smart] EARLY-DEATH mark-failed key=%s proxy=%s firstReadLat=%dms err=%v",
+	s.deferFailure(key, domain, proxyName, false, 0.8)
+	log.Debugln("[Smart] EARLY-DEATH pending-failure key=%s proxy=%s firstReadLat=%dms err=%v",
 		key, proxyName, firstReadLatencyMs, readErr)
 }
 
@@ -981,7 +983,7 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 				if tunnel.ShouldStopRetry(err) {
 					return nil, err
 				}
-				s.routeTable.MarkUDPFailed(key, bestName, domain, 1.0)
+				s.deferFailure(key, domain, bestName, true, 1.0)
 				failedBest = bestName
 				break
 			}

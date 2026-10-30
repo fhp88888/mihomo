@@ -69,6 +69,7 @@ func TestSmartSampledConnectionFeedback(t *testing.T) {
 		conn := s.wrapTCPConn(&resetSampleConn{}, &stubProxy{name: "proxy"}, metadata, 100)
 		_, _ = conn.Read(make([]byte, 1))
 		_ = conn.Close()
+		s.confirmFailures("witness")
 		record := rt.Snapshot("test").Rows[0].Domains[0].Proxies["proxy"]
 		if record.Attributes.TTFB != 0 {
 			t.Fatalf("rate=%v TTFB=%d", rate, record.Attributes.TTFB)

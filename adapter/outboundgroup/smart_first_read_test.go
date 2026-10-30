@@ -87,6 +87,10 @@ func TestSmartFirstReadClassifiesDataFailuresAndCancellation(t *testing.T) {
 						} else {
 							_, _ = conn.Read(make([]byte, 64))
 						}
+						if got := rt.ProxyFailedCount(key, domain, "p"); got != 0 {
+							t.Fatalf("unconfirmed penalty=%v", got)
+						}
+						s.confirmFailures("witness")
 						if got := rt.ProxyFailedCount(key, domain, "p"); math.Abs(got-tc.penalty) > 1e-9 {
 							t.Fatalf("penalty before close=%v, want %v", got, tc.penalty)
 						}
