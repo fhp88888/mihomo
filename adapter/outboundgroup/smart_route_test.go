@@ -48,6 +48,7 @@ func TestCheckEarlyDeath(t *testing.T) {
 	t.Run("early death marks failed", func(t *testing.T) {
 		s, before := setup()
 		s.checkEarlyDeath(key, "example.com", proxyName, errors.New("connection reset by peer"), 100, nil)
+		s.confirmFailures("witness")
 		if got := routeFailedCount(t, s.routeTable, key, "example.com", proxyName); got != before+0.8 {
 			t.Fatalf("FailedCount = %v, want %v", got, before+0.8)
 		}
@@ -95,6 +96,7 @@ func TestCheckEarlyDeath(t *testing.T) {
 		// Only upload flowed, no download — the response never arrived, so the
 		// connection died before completing the exchange.
 		s.checkEarlyDeath(key, "example.com", proxyName, errors.New("connection reset by peer"), 100, newFakeTracker(1024, 0))
+		s.confirmFailures("witness")
 		if got := routeFailedCount(t, s.routeTable, key, "example.com", proxyName); got != before+0.8 {
 			t.Fatalf("FailedCount = %v, want %v", got, before+0.8)
 		}
@@ -127,6 +129,7 @@ func TestCheckResetByPeer(t *testing.T) {
 		err := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
 		s.checkResetByPeer(key, "example.com", proxyName, err)
 		// RST carries a lighter 0.4 penalty, not the full early-death 0.8.
+		s.confirmFailures("witness")
 		if got := routeFailedCount(t, s.routeTable, key, "example.com", proxyName); got != before+0.4 {
 			t.Fatalf("FailedCount = %v, want %v", got, before+0.4)
 		}
