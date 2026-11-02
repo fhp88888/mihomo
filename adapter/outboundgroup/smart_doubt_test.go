@@ -123,3 +123,44 @@ func TestDownloadValidatedRouteCanImproveWithoutNewDoubt(t *testing.T) {
 		t.Fatal("validated route prevented future transfer improvement")
 	}
 }
+
+func TestDoubtUsesExistingHostTimerAndSkipsFeedback(t *testing.T) {
+	p, q := newResponseProxy("p", 200), newResponseProxy("q", 200)
+	s := newResponseSmart(t, p, q)
+	s.sampleRate = 1
+	m := &C.Metadata{Host: "doubt.example.com"}
+	key, domain := routeKey(m), routeDomain(m)
+	serve := func(ttfb int64) {
+		conn := s.wrapTCPConn(&firstReadResultConn{results: []firstReadResult{{n: 1}}}, p, m, ttfb)
+		if _, err := conn.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ttfb := range []int64{100, 100, 100, 900, 900} {
+		serve(ttfb)
+	}
+	nodes, _ := s.store.GetHostStatus(s.Name(), s.configName, domain, s.maxFailedTimes)
+	if nodes["p"] != blockCodeAnswer {
+		t.Fatal("doubt did not use the existing host timer")
+	}
+	before, _ := s.routeTable.ProxyTTFBPrior(key, domain, "p")
+	serve(3000)
+	after, _ := s.routeTable.ProxyTTFBPrior(key, domain, "p")
+	if before != after {
+		t.Fatal("excluded connection changed history")
+	}
+	if got := s.responseCandidates(m, []C.Proxy{p, q}); len(got) != 1 || got[0].Name() != "q" {
+		t.Fatal("existing filter did not exclude node")
+	}
+	recovery := m.Clone()
+	recovery.WildcardTarget, recovery.SmartTarget = domain, domain
+	s.applyNodeAnswer(recovery, "p", smart.Verdict{Action: smart.VerdictReachable})
+	serve(90)
+	after, _ = s.routeTable.ProxyTTFBPrior(key, domain, "p")
+	if s.nodeBlocked(domain, "p") || after.Mean >= before.Mean {
+		t.Fatal("shared recovery did not resume learning")
+	}
+}
