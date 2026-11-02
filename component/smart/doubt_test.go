@@ -6,6 +6,33 @@ import (
 	"time"
 )
 
+func TestDoubtThresholdBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		reference, deviation, value float64
+		download, abnormal          bool
+	}{
+		{"ttfb minimum equal", 100, 0, 150, false, false},
+		{"ttfb minimum exceeded", 100, 0, 151, false, true},
+		{"ttfb ratio equal", 500, 0, 600, false, false},
+		{"ttfb ratio exceeded", 500, 0, 601, false, true},
+		{"ttfb deviation equal", 100, 40, 180, false, false},
+		{"ttfb deviation exceeded", 100, 40, 181, false, true},
+		{"download ratio equal", 1000, 0, 600, true, false},
+		{"download ratio exceeded", 1000, 0, 599, true, true},
+		{"download deviation equal", 1000, 250, 500, true, false},
+		{"download deviation exceeded", 1000, 250, 499, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := qualityDoubt{reference: tc.reference, deviation: tc.deviation, samples: 3}
+			q.observe(tc.value, 1, tc.download, time.Now())
+			if (q.bad == 1) != tc.abnormal {
+				t.Fatalf("bad votes=%d, want abnormal=%t", q.bad, tc.abnormal)
+			}
+		})
+	}
+}
+
 func TestDoubtIndependentEvidenceRecoveryAndExpiry(t *testing.T) {
 	now := time.Now()
 	q := qualityDoubt{}
