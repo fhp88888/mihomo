@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/smart"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -38,4 +39,24 @@ func (s *Smart) evaluateDoubtDownload(key, domain, best, candidate string, ttfb 
 	if speed > baseline.RecentSpeed*1.3 && float64(ttfb) <= ttfbLimit && s.routeTable.PromoteDoubtBest(key, domain, best, candidate, baseline.Generation, true) {
 		log.Infoln("[SmartDoubt] promoted target=%s incumbent=%s candidate=%s reason=download before=%.0fB/s after=%.0fB/s ttfb=%dms", domain, best, candidate, baseline.RecentSpeed, speed, ttfb)
 	}
+}
+
+// Share the existing host exclusion timer and recovery with HTTP probes.
+func (s *Smart) disableDoubtNode(metadata *C.Metadata, node string) {
+	if s.store == nil {
+		return
+	}
+	m := metadata.Clone()
+	m.WildcardTarget = routeDomain(m)
+	m.SmartTarget = m.WildcardTarget
+	s.markNodeFailure(m, node, true, true, blockCodeAnswer, 5*time.Minute)
+}
+
+func (s *Smart) nodeBlocked(domain, node string) bool {
+	if s.store == nil {
+		return false
+	}
+	nodes, blocked := s.store.GetHostStatus(s.Name(), s.configName, domain, s.maxFailedTimes)
+	code := nodes[node]
+	return code != 0 && (!blocked || code == 1)
 }
