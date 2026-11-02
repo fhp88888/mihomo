@@ -48,9 +48,9 @@ func (q *qualityDoubt) observe(value float64, connection uint64, download bool, 
 		q.samples++
 		return false
 	}
-	abnormal := value > q.reference*1.5 && value-q.reference > math.Max(100, 3*q.deviation)
+	abnormal := value > q.reference*1.2 && value-q.reference > math.Max(50, 2*q.deviation)
 	if download {
-		abnormal = value < q.reference*.6 && q.reference-value > 3*q.deviation
+		abnormal = value < q.reference*.6 && q.reference-value > 2*q.deviation
 	}
 	if abnormal {
 		q.good = 0
