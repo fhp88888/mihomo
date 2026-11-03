@@ -137,8 +137,9 @@ func ClassifyResponse(status int, header http.Header, body []byte, now time.Time
 		return record(rateLimitTTL(header, now), "quota exhausted")
 	case IsRegionUnavailableText(body):
 		return record(probeRegionalBlockTTL, ReasonRegionUnavailable)
-	case status == http.StatusForbidden:
-		return record(probeDefaultBlockTTL, ReasonForbidden)
+	// 403 for unknwon reason
+	// case status == http.StatusForbidden:
+	// 	return record(probeDefaultBlockTTL, ReasonForbidden)
 	case status == http.StatusUnavailableForLegalReasons:
 		return record(probeRegionalBlockTTL, "unavailable for legal reasons")
 	case status == http.StatusMisdirectedRequest:
