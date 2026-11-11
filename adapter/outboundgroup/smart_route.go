@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smart/tcpstats"
 	C "github.com/metacubex/mihomo/constant"
@@ -567,6 +568,11 @@ func (s *Smart) dialTCP(ctx context.Context, proxy C.Proxy, metadata *C.Metadata
 		err = errors.New("proxy dial returned nil connection without error")
 	}
 	if err != nil {
+		if errors.Is(err, iface.ErrIfaceNotFound) {
+			log.Debugln("[Smart] route key=%s dial %s failed after %dms: local interface failure: %v",
+				key, proxy.Name(), connectTime, err)
+			return nil, connectTime, err
+		}
 		log.Debugln("[Smart] route key=%s dial %s failed after %dms: %v",
 			key, proxy.Name(), connectTime, err)
 		if !tunnel.ShouldStopRetry(err) && !errors.Is(err, context.Canceled) {
@@ -993,7 +999,12 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 				if tunnel.ShouldStopRetry(err) {
 					return nil, err
 				}
-				s.deferFailure(key, domain, bestName, true, 1.0)
+				if errors.Is(err, iface.ErrIfaceNotFound) {
+					log.Debugln("[Smart] UDP route key=%s target=%s proxy=%s local interface failure: %v",
+						key, domain, bestName, err)
+				} else {
+					s.deferFailure(key, domain, bestName, true, 1.0)
+				}
 				failedBest = bestName
 				break
 			}
