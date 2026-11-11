@@ -69,16 +69,6 @@ func updateUI(w http.ResponseWriter, r *http.Request) {
 }
 
 func updateLgbmModel(w http.ResponseWriter, r *http.Request) {
-	err := updater.UpdateLgbmModelDatabase()
-	if err != nil {
-		log.Warnln("%s", err)
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, newError(fmt.Sprintf("%s", err)))
-		return
-	}
-
-	render.JSON(w, r, render.M{"status": "ok"})
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	render.Status(r, http.StatusNotImplemented)
+	render.JSON(w, r, newError("LightGBM is disabled in Beta"))
 }

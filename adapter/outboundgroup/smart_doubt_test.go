@@ -157,7 +157,7 @@ func TestDoubtUsesExistingHostTimerAndSkipsFeedback(t *testing.T) {
 	}
 	recovery := m.Clone()
 	recovery.WildcardTarget, recovery.SmartTarget = domain, domain
-	s.applyNodeAnswer(recovery, "p", smart.Verdict{Action: smart.VerdictReachable})
+	s.applyNodeAnswer(recovery, p, smart.Verdict{Action: smart.VerdictReachable})
 	serve(90)
 	after, _ = s.routeTable.ProxyTTFBPrior(key, domain, "p")
 	if s.nodeBlocked(domain, "p") || after.Mean >= before.Mean {

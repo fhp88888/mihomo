@@ -61,6 +61,32 @@ type ExitProber interface {
 	ExitProbe(ctx context.Context, wantASN bool) (*ExitProbeResult, error)
 }
 
+// ErrTargetTraceUnavailable means the endpoint answered without an exit label.
+var ErrTargetTraceUnavailable = errors.New("target trace unavailable")
+
+type TargetExitProber interface {
+	TargetExitProbe(ctx context.Context, host string, wantASN bool) (*ExitProbeResult, error)
+}
+
+type targetExitKey struct {
+	host string
+	node string
+}
+
+type targetExitRecord struct {
+	exitRecord
+	pending   VerdictAction
+	pendingAt time.Time
+	inflight  bool
+}
+
+type targetTraceState struct {
+	witness    string
+	witnessAt  time.Time
+	until      time.Time
+	backfillAt time.Time
+}
+
 type ExitInfo struct {
 	Region  string `json:"region,omitempty"`
 	ASN     string `json:"asn,omitempty"`
@@ -120,6 +146,10 @@ type ExitWatcher struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	validNode func(string) bool
+
+	targetMu     sync.Mutex
+	targetLabels map[targetExitKey]*targetExitRecord
+	targetTrace  map[string]targetTraceState
 }
 
 type ExitWatcherOptions struct {
@@ -433,6 +463,20 @@ func (t *SuspectTracker) Suspected(target, key string, now time.Time) bool {
 	return ok && state.owner != "" && state.until > now.UnixNano()
 }
 
+func (t *SuspectTracker) hasSuspicion(target string, now time.Time) bool {
+	if !t.Active() {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, until := range t.suspected[target] {
+		if until > now.UnixNano() {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *SuspectTracker) Active() bool {
 	return t.active.Load()
 }
@@ -691,38 +735,7 @@ func (w *ExitWatcher) MaybeProbe(parent context.Context, proxy C.Proxy) {
 		return
 	}
 
-	w.lifecycle.Lock()
-	if w.closed {
-		w.lifecycle.Unlock()
-		w.inflight.Delete(node)
-		return
-	}
-	w.wg.Add(1)
-	w.lifecycle.Unlock()
-	go func() {
-		defer w.wg.Done()
-		defer w.inflight.Delete(node)
-
-		done, ok := TryStartExitProbe()
-		if !ok {
-			return
-		}
-		defer done()
-		if !AllowGlobalProbe(time.Now()) {
-			return
-		}
-
-		if parent == nil {
-			parent = context.Background()
-		}
-		ctx, cancel := context.WithTimeout(parent, ProbeTimeout)
-		defer cancel()
-		stop := context.AfterFunc(w.ctx, cancel)
-		defer stop()
-		if ctx.Err() != nil || w.ctx.Err() != nil {
-			return
-		}
-
+	if !w.runProbe(parent, node, func() { w.inflight.Delete(node) }, func(ctx context.Context) {
 		wantASN := w.wantASN != nil && w.wantASN()
 		result, err := prober.ExitProbe(ctx, wantASN)
 		if w.ctx.Err() != nil || errors.Is(ctx.Err(), context.Canceled) || (w.validNode != nil && !w.validNode(node)) {
@@ -751,14 +764,239 @@ func (w *ExitWatcher) MaybeProbe(parent context.Context, proxy C.Proxy) {
 		w.storeExitState(node, w.Info(node))
 		for _, target := range w.Release(node) {
 			log.Debugln("[SmartProbe] Exit refusal released [%s] target [%s] node [%s] after its exit answer", w.name, target, node)
-			w.confirm(target, node)
+			w.confirm(target, node, w.exitInfo(target, node))
 		}
 		for _, target := range w.ReleaseSuccess(node) {
 			log.Debugln("[SmartProbe] Exit control released [%s] target [%s] node [%s] after its exit answer", w.name, target, node)
-			w.Clear(target, node)
-			w.NoteSuccess(target, node)
+			w.applyExitEvidence(target, node, VerdictReachable)
+		}
+	}) {
+		w.inflight.Delete(node)
+	}
+}
+
+func (w *ExitWatcher) runProbe(parent context.Context, node string, release func(), probe func(context.Context)) bool {
+	done, ok := TryStartExitProbe()
+	if !ok {
+		return false
+	}
+	if !AllowGlobalProbe(time.Now()) {
+		done()
+		return false
+	}
+
+	w.lifecycle.Lock()
+	if w.closed {
+		w.lifecycle.Unlock()
+		done()
+		return false
+	}
+	w.wg.Add(1)
+	w.lifecycle.Unlock()
+	go func() {
+		defer w.wg.Done()
+		defer done()
+		defer release()
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, ProbeTimeout)
+		defer cancel()
+		stop := context.AfterFunc(w.ctx, cancel)
+		defer stop()
+		if ctx.Err() == nil && w.ctx.Err() == nil && (w.validNode == nil || w.validNode(node)) {
+			probe(ctx)
 		}
 	}()
+	return true
+
+}
+
+// ObserveTarget prefers a label measured through this node for this hostname.
+func (w *ExitWatcher) ObserveTarget(ctx context.Context, proxy C.Proxy, target, host string, success bool) {
+	node := proxy.Name()
+	w.EnsureLoaded(node)
+	action := VerdictRecord
+	if success {
+		action = VerdictReachable
+	}
+	if prober, ok := proxy.(TargetExitProber); ok && host != "" {
+		key := targetExitKey{host: target, node: node}
+		if w.probeTarget(ctx, key, prober, action) {
+			return
+		}
+	}
+	w.applyExitEvidence(target, node, action)
+	w.MaybeProbe(ctx, proxy)
+}
+
+func (w *ExitWatcher) applyExitEvidence(target, node string, action VerdictAction) {
+	switch action {
+	case VerdictReachable:
+		info := w.exitInfo(target, node)
+		w.clear(target, info)
+		w.noteSuccess(target, node, info)
+	case VerdictRecord:
+		w.Note(target, node)
+	}
+}
+
+func (w *ExitWatcher) targetLabel(target, node string) ExitInfo {
+	w.targetMu.Lock()
+	defer w.targetMu.Unlock()
+	if rec := w.targetLabels[targetExitKey{host: target, node: node}]; rec != nil &&
+		rec.info.Updated != 0 && time.Since(time.Unix(rec.info.Updated, 0)) < exitRegionTTL {
+		return rec.info
+	}
+	return ExitInfo{}
+}
+
+func (w *ExitWatcher) probeTarget(ctx context.Context, key targetExitKey, prober TargetExitProber, action VerdictAction) bool {
+	now := time.Now()
+	w.targetMu.Lock()
+	if now.Before(w.targetTrace[key.host].until) {
+		w.targetMu.Unlock()
+		return false
+	}
+	rec := w.targetLabels[key]
+	if rec != nil && (rec.info.Updated != 0 && now.Unix()-rec.info.Updated < int64(exitRegionTTL.Seconds()) ||
+		rec.failed != 0 && now.Unix()-rec.failed < int64(exitProbeRetryGap.Seconds())) {
+		w.targetMu.Unlock()
+		return false
+	}
+	if rec == nil {
+		if len(w.targetLabels) >= suspectMaxTargets {
+			for oldKey, old := range w.targetLabels {
+				if !old.inflight &&
+					now.Unix()-old.info.Updated >= int64(exitRegionTTL.Seconds()) &&
+					now.Unix()-old.failed >= int64(exitProbeRetryGap.Seconds()) {
+					delete(w.targetLabels, oldKey)
+				}
+			}
+			if len(w.targetLabels) >= suspectMaxTargets {
+				w.targetMu.Unlock()
+				return false
+			}
+		}
+		if w.targetLabels == nil {
+			w.targetLabels = make(map[targetExitKey]*targetExitRecord)
+		}
+		rec = &targetExitRecord{}
+		w.targetLabels[key] = rec
+	}
+	if action != VerdictIgnore {
+		rec.pending = action
+		rec.pendingAt = now
+	}
+	if rec.inflight {
+		w.targetMu.Unlock()
+		return true
+	}
+	rec.inflight = true
+
+	release := func() {
+		w.targetMu.Lock()
+		rec.inflight = false
+		w.targetMu.Unlock()
+	}
+	admitted := w.runProbe(ctx, key.node, release, func(probeCtx context.Context) {
+		wantASN := w.wantASN != nil && w.wantASN()
+		result, err := prober.TargetExitProbe(probeCtx, key.host, wantASN)
+		if w.ctx.Err() != nil || errors.Is(probeCtx.Err(), context.Canceled) ||
+			(w.validNode != nil && !w.validNode(key.node)) {
+			return
+		}
+		at := time.Now()
+		w.targetMu.Lock()
+		if err == nil && (result == nil || result.Region == "" || result.Key == "") {
+			err = ErrTargetTraceUnavailable
+		}
+		if err == nil {
+			rec.info = ExitInfo{Region: result.Region, ASN: result.ASN, Key: result.Key, Updated: at.Unix()}
+			rec.failed = 0
+			state := w.targetTrace[key.host]
+			state.witness, state.witnessAt, state.until = "", time.Time{}, time.Time{}
+			w.setTargetTrace(key.host, state, at)
+		} else {
+			rec.failed = at.Unix()
+			if errors.Is(err, ErrTargetTraceUnavailable) {
+				state := w.targetTrace[key.host]
+				if state.witness != "" && state.witness != key.node && at.Sub(state.witnessAt) < exitRegionTTL {
+					state.until = at.Add(exitRegionTTL)
+				}
+				state.witness = key.node
+				state.witnessAt = at
+				w.setTargetTrace(key.host, state, at)
+			}
+		}
+		pending := rec.pending
+		if at.Sub(rec.pendingAt) > suspectConfirmWindow {
+			pending = VerdictIgnore
+		}
+		rec.pending = VerdictIgnore
+		w.targetMu.Unlock()
+		w.applyExitEvidence(key.host, key.node, pending)
+		if pending != VerdictIgnore && (err != nil || result == nil) {
+			if proxy, ok := prober.(C.Proxy); ok {
+				w.MaybeProbe(ctx, proxy)
+			}
+		}
+	})
+	if !admitted {
+		rec.inflight = false
+		rec.pending = VerdictIgnore
+	}
+	w.targetMu.Unlock()
+	return admitted
+}
+
+// setTargetTrace requires targetMu to be held.
+func (w *ExitWatcher) setTargetTrace(host string, state targetTraceState, now time.Time) {
+	if w.targetTrace == nil {
+		w.targetTrace = make(map[string]targetTraceState)
+	}
+	if _, exists := w.targetTrace[host]; !exists && len(w.targetTrace) >= suspectMaxTargets {
+		for key, old := range w.targetTrace {
+			if now.Sub(old.backfillAt) >= exitRegionTTL && !now.Before(old.until) {
+				delete(w.targetTrace, key)
+			}
+		}
+		if len(w.targetTrace) >= suspectMaxTargets {
+			return
+		}
+	}
+	w.targetTrace[host] = state
+}
+
+func (w *ExitWatcher) Backfill(ctx context.Context, host string, proxies []C.Proxy) {
+	now := time.Now()
+	if !w.regions.hasSuspicion(host, now) && !w.asns.hasSuspicion(host, now) {
+		return
+	}
+	w.targetMu.Lock()
+	state := w.targetTrace[host]
+	if now.Before(state.until) || now.Before(state.backfillAt) {
+		w.targetMu.Unlock()
+		return
+	}
+	state.backfillAt = now.Add(2 * time.Second)
+	w.setTargetTrace(host, state, now)
+	w.targetMu.Unlock()
+	for _, proxy := range proxies {
+		if len(exitProbeInflight) == cap(exitProbeInflight) {
+			return
+		}
+		if prober, ok := proxy.(TargetExitProber); ok {
+			w.probeTarget(ctx, targetExitKey{host: host, node: proxy.Name()}, prober, VerdictIgnore)
+		}
+	}
+}
+
+func (w *ExitWatcher) exitInfo(target, node string) ExitInfo {
+	if info := w.targetLabel(target, node); info.Region != "" || info.ASN != "" {
+		return info
+	}
+	return w.Info(node)
 }
 
 // Close stops admission, cancels probes and waits before the final store flush.
@@ -836,26 +1074,30 @@ func (w *ExitWatcher) loadExitState(node string) (ExitInfo, int64, bool) {
 // Note blames a refusal on the node's own answer; while that answer is unknown the
 // suspicion waits for it instead of being dropped. It reports whether a suspicion was raised.
 func (w *ExitWatcher) Note(target, node string) bool {
-	if w.Info(node).Region == "" && w.asnOf(node) == "" {
+	info := w.exitInfo(target, node)
+	if info.Region == "" && w.asnOf(info) == "" {
 		w.Withhold(target, node)
 		log.Debugln("[SmartProbe] Exit refusal [%s] target [%s] node [%s] held until its exit answer arrives", w.name, target, node)
 		return false
 	}
-	return w.confirm(target, node)
+	return w.confirm(target, node, info)
 }
 
 // NoteSuccess records a 2xx control answer of the target and reports whether it raised a
 // suspicion for another key; an answer that arrives before the node's exit is held and later
 // replayed by ReleaseSuccess.
 func (w *ExitWatcher) NoteSuccess(target, node string) bool {
-	info := w.Info(node)
-	asn := w.asnOf(node)
+	return w.noteSuccess(target, node, w.exitInfo(target, node))
+}
+
+func (w *ExitWatcher) noteSuccess(target, node string, info ExitInfo) bool {
+	asn := w.asnOf(info)
 	if info.Region == "" && asn == "" {
 		w.WithholdSuccess(target, node)
 		log.Debugln("[SmartProbe] Exit control [%s] target [%s] node [%s] held until its exit answer arrives", w.name, target, node)
 		return false
 	}
-	identity := w.identity(node)
+	identity := exitIdentity(info, node)
 	now := time.Now()
 	raised := false
 	if info.Region != "" {
@@ -875,18 +1117,18 @@ func (w *ExitWatcher) NoteSuccess(target, node string) bool {
 	return raised
 }
 
-func (w *ExitWatcher) confirm(target, node string) bool {
+func (w *ExitWatcher) confirm(target, node string, info ExitInfo) bool {
 	now := time.Now()
-	identity := w.identity(node)
+	identity := exitIdentity(info, node)
 	raised := false
-	if region := w.Info(node).Region; region != "" {
+	if region := info.Region; region != "" {
 		if w.regions.Note(target, region, identity, now) {
 			raised = true
 			log.Debugln("[SmartProbe] Exit suspect [%s] target [%s] region [%s] raised by node [%s]",
 				w.name, target, region, node)
 		}
 	}
-	if asn := w.asnOf(node); asn != "" {
+	if asn := w.asnOf(info); asn != "" {
 		if w.asns.Note(target, asn, identity, now) {
 			raised = true
 			log.Debugln("[SmartProbe] Exit suspect [%s] target [%s] asn [%s] raised by node [%s]",
@@ -897,19 +1139,19 @@ func (w *ExitWatcher) confirm(target, node string) bool {
 }
 
 // identity tells the exit machines of two nodes apart, falling back to the node name.
-func (w *ExitWatcher) identity(node string) string {
-	if key := w.Info(node).Key; key != "" {
+func exitIdentity(info ExitInfo, node string) string {
+	if key := info.Key; key != "" {
 		return key
 	}
 	return node
 }
 
 // asnOf reports the network of a node only while the group works with networks.
-func (w *ExitWatcher) asnOf(node string) string {
+func (w *ExitWatcher) asnOf(info ExitInfo) string {
 	if w.wantASN == nil || !w.wantASN() {
 		return ""
 	}
-	return w.Info(node).ASN
+	return info.ASN
 }
 
 // Suspected reports whether the region the node lands in, or the network it runs on, is
@@ -919,7 +1161,7 @@ func (w *ExitWatcher) Suspected(target, node string) bool {
 		return false
 	}
 	now := time.Now()
-	info := w.Info(node)
+	info := w.exitInfo(target, node)
 	if info.Region != "" && w.regions.Suspected(target, info.Region, now) {
 		return true
 	}
@@ -937,7 +1179,7 @@ func (w *ExitWatcher) Defer(target, node string, now time.Time, lease time.Durat
 	if !w.regions.Active() && !w.asns.Active() {
 		return false
 	}
-	info := w.Info(node)
+	info := w.exitInfo(target, node)
 	if w.wantASN != nil && w.wantASN() && info.ASN != "" && w.asns.Defer(target, info.ASN, node, now, lease) {
 		return true
 	}
@@ -948,7 +1190,7 @@ func (w *ExitWatcher) Defer(target, node string, now time.Time, lease time.Durat
 }
 
 func (w *ExitWatcher) AllowFallback(target, node string, now time.Time, lease time.Duration) bool {
-	info := w.Info(node)
+	info := w.exitInfo(target, node)
 	regionSuspected := info.Region != "" && w.regions.Suspected(target, info.Region, now)
 	asnSuspected := w.wantASN != nil && w.wantASN() && info.ASN != "" && w.asns.Suspected(target, info.ASN, now)
 	if !regionSuspected && !asnSuspected {
@@ -972,10 +1214,14 @@ func (w *ExitWatcher) AllowFallback(target, node string, now time.Time, lease ti
 
 // Clear drops the suspicions an answered node has disproved.
 func (w *ExitWatcher) Clear(target, node string) {
-	if region := w.Info(node).Region; region != "" {
+	w.clear(target, w.exitInfo(target, node))
+}
+
+func (w *ExitWatcher) clear(target string, info ExitInfo) {
+	if region := info.Region; region != "" {
 		w.regions.Clear(target, region)
 	}
-	if asn := w.asnOf(node); asn != "" {
+	if asn := w.asnOf(info); asn != "" {
 		w.asns.Clear(target, asn)
 	}
 }

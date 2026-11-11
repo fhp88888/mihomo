@@ -33,30 +33,17 @@ func (s *Smart) markNodeFailure(metadata *C.Metadata, proxyName string, isDegrad
 	return failedBlock
 }
 
-func (s *Smart) applyNodeAnswer(metadata *C.Metadata, node string, verdict smart.Verdict) {
+func (s *Smart) applyNodeAnswer(metadata *C.Metadata, proxy C.Proxy, verdict smart.Verdict) {
+	node := proxy.Name()
 	switch verdict.Action {
 	case smart.VerdictReachable:
 		s.markNodeFailure(metadata, node, false, true, 0, 0)
-		if s.exitWatch != nil && verdict.ControlSuccess {
-			s.exitWatch.EnsureLoaded(node)
-			s.exitWatch.Clear(routeDomain(metadata), node)
-			s.exitWatch.NoteSuccess(routeDomain(metadata), node)
-		}
 	case smart.VerdictRecord:
 		s.markNodeFailure(metadata, node, true, true, blockCodeAnswer, verdict.TTL)
 		s.trace.update(func(data *smartTraceSummary) { data.avoid++ })
-		if s.exitWatch != nil && smart.RegionEvidence(verdict.Reason) {
-			s.exitWatch.EnsureLoaded(node)
-			s.exitWatch.Note(routeDomain(metadata), node)
-		}
 	}
 	if s.exitWatch != nil && (verdict.ControlSuccess || (verdict.Action == smart.VerdictRecord && smart.RegionEvidence(verdict.Reason))) {
-		for _, proxy := range s.GetProxies(false) {
-			if proxy.Name() == node {
-				s.exitWatch.MaybeProbe(s.ctx, proxy)
-				break
-			}
-		}
+		s.exitWatch.ObserveTarget(s.ctx, proxy, routeDomain(metadata), metadata.Host, verdict.ControlSuccess)
 	}
 }
 
@@ -91,7 +78,7 @@ func (s *Smart) checkHostStatus() {
 	var toProbe []checkItem
 	now := time.Now()
 	for _, it := range items {
-		if s.probeThrottle.Blind(it.host, now) {
+		if s.probeThrottle.Blind(it.wildcardTarget, now) {
 			continue
 		}
 		if rand.Float64() < 0.5 {
@@ -129,10 +116,10 @@ func (s *Smart) checkHostStatus() {
 				}
 				verdict := s.probeVerdict(p, it.host)
 				done()
-				if s.ctx.Err() != nil || s.selected != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == it.nodeName }) || !s.probeThrottle.AllowHostRecord(it.host, verdict, time.Now()) {
+				if s.ctx.Err() != nil || s.selected != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == it.nodeName }) || !s.probeThrottle.AllowHostRecord(it.wildcardTarget, it.nodeName, verdict, time.Now()) {
 					continue
 				}
-				s.applyNodeAnswer(metadata, it.nodeName, verdict)
+				s.applyNodeAnswer(metadata, p, verdict)
 				switch verdict.Action {
 				case smart.VerdictReachable:
 					log.Debugln("[SmartProbe] Recheck Group: [%s] - Node: [%s] - Host: [%s] recovered [%s]", s.Name(), it.nodeName, it.host, verdict.Reason)
@@ -169,7 +156,7 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy) {
 		return
 	}
 	// a blind host is not probed until its window passes, then one probe decides its state
-	if s.probeThrottle.Blind(metadata.Host, now) {
+	if s.probeThrottle.Blind(metadata.WildcardTarget, now) {
 		return
 	}
 	if !smart.AllowGlobalProbe(now) {
@@ -199,7 +186,7 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy) {
 			log.Debugln("[SmartProbe] Probe Group: [%s] - Node: [%s] - Host: [%s] ignored answer [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
 			return
 		}
-		if !s.probeThrottle.AllowHostRecord(clone.Host, verdict, time.Now()) {
+		if !s.probeThrottle.AllowHostRecord(clone.WildcardTarget, nodeName, verdict, time.Now()) {
 			log.Debugln("[SmartProbe] Probe Group: [%s] - Node: [%s] - Host: [%s] kept, no node reaches the host [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
 			return
 		}
@@ -211,13 +198,13 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy) {
 		}
 
 		if verdict.Action == smart.VerdictReachable {
-			s.applyNodeAnswer(clone, nodeName, verdict)
+			s.applyNodeAnswer(clone, proxy, verdict)
 			log.Debugln("[SmartProbe] Probe Group: [%s] - Node: [%s] - Host: [%s] recovered [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
 			return
 		}
 
 		s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, time.Now())
-		s.applyNodeAnswer(clone, nodeName, verdict)
+		s.applyNodeAnswer(clone, proxy, verdict)
 		log.Debugln("[SmartProbe] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, clone.Host, verdict.TTL, verdict.Reason)
 	}()
 }
@@ -251,13 +238,15 @@ func (s *Smart) responseCandidates(metadata *C.Metadata, proxies []C.Proxy) []C.
 		return s.exitCandidates(metadata, proxies)
 	}
 	available := make([]C.Proxy, 0, len(proxies))
+	usable := false
 	for _, p := range proxies {
 		code := failed[p.Name()]
 		if code == 0 || (blocked && code != 1) {
 			available = append(available, p)
+			usable = usable || (p.AliveForTestUrl(s.testUrl) && (metadata.NetWork != C.UDP || p.SupportUDP()))
 		}
 	}
-	if len(available) == 0 {
+	if !usable {
 		eligible := make([]string, 0, len(proxies))
 		for _, p := range proxies {
 			if p.AliveForTestUrl(s.testUrl) && (metadata.NetWork != C.UDP || p.SupportUDP()) {
@@ -270,6 +259,7 @@ func (s *Smart) responseCandidates(metadata *C.Metadata, proxies []C.Proxy) []C.
 		// Re-read even when this caller did not restore: a concurrent request
 		// may have reopened the candidate while we were waiting for the lock.
 		failed, blocked = s.store.GetHostStatus(s.Name(), s.configName, routeDomain(metadata), s.maxFailedTimes)
+		available = available[:0]
 		for _, p := range proxies {
 			if code := failed[p.Name()]; code == 0 || (blocked && code != 1) {
 				available = append(available, p)
@@ -286,6 +276,9 @@ func (s *Smart) exitCandidates(metadata *C.Metadata, proxies []C.Proxy) []C.Prox
 		return proxies
 	}
 	target, now := routeDomain(metadata), time.Now()
+	if metadata.Host != "" && !s.probeThrottle.Blind(target, now) {
+		s.exitWatch.Backfill(s.ctx, target, proxies)
+	}
 	var available, deferred []C.Proxy
 	healthy := false
 	for _, p := range proxies {

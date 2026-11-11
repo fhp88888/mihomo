@@ -180,7 +180,7 @@ func GetGeneral() *config.General {
 		KeepAliveInterval:  int(keepalive.KeepAliveInterval() / time.Second),
 		KeepAliveIdle:      int(keepalive.KeepAliveIdle() / time.Second),
 		DisableKeepAlive:   keepalive.DisableKeepAlive(),
-		LgbmAutoUpdate:     updater.LgbmAutoUpdate(),
+		LgbmAutoUpdate:     false,
 		LgbmUpdateInterval: updater.LgbmUpdateInterval(),
 		LgbmUrl:            lightgbm.LgbmUrl(),
 	}
@@ -381,7 +381,6 @@ func updateUpdater(cfg *config.Config) {
 	updater.SetGeoAutoUpdate(general.GeoAutoUpdate)
 	updater.SetGeoUpdateInterval(general.GeoUpdateInterval)
 
-	updater.SetLgbmAutoUpdate(general.LgbmAutoUpdate)
 	updater.SetLgbmUpdateInterval(general.LgbmUpdateInterval)
 
 	controller := cfg.Controller
@@ -433,7 +432,6 @@ func updateGeneral(general *config.General, logging bool) {
 	geodata.SetMmdbUrl(general.GeoXUrl.Mmdb)
 	geodata.SetASNUrl(general.GeoXUrl.ASN)
 	lightgbm.SetLgbmUrl(general.LgbmUrl)
-	lightgbm.InitCollector(general.SmartCollectorSize)
 	mihomoHttp.SetUA(general.GlobalUA)
 	resource.SetETag(general.ETagSupport)
 }

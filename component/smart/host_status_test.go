@@ -177,3 +177,26 @@ func TestHostAnswerConcurrentRechecks(t *testing.T) {
 		t.Fatal("concurrent rechecks lost answer history")
 	}
 }
+
+func TestTransportExclusionDoesNotExtendHTTPBackoff(t *testing.T) {
+	store, path := newTestStore(t)
+	defer closeTestStore(t, path)
+	cfg, group, target := filepath.Base(path), "g", "backoff.example"
+	meta := &C.Metadata{Host: target}
+	key := FormatDBKey(KeyTypeHostFailures, cfg, group, target)
+	t.Cleanup(func() { hostStatusCache.Delete(key) })
+
+	store.UpdateHostStatus(group, cfg, target, meta, "http", 5, 5, true, true, 2, time.Minute)
+	hs, _ := hostStatusCache.Get(key)
+	hs.mu.Lock()
+	hs.LastFailure = time.Now().Add(-hostStatusRetryAfter + time.Minute).Unix()
+	lastHTTPFailure := hs.LastFailure
+	hs.mu.Unlock()
+
+	store.UpdateHostStatus(group, cfg, target, meta, "transport", 5, 5, true, true, HostStatusHighRetransmission, 0)
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if hs.LastFailure != lastHTTPFailure || hs.Codes[HostStatusHighRetransmission].BackoffUntil["transport"] <= lastHTTPFailure {
+		t.Fatal("transport exclusion and HTTP backoff did not keep independent clocks")
+	}
+}

@@ -27,7 +27,7 @@ const (
 	probeGlobalBurst     = 10
 	probeMaxInflight     = 4
 
-	probeHostBlindThreshold = 6
+	probeHostRefusalThreshold = 3
 
 	probeMaxEntries = 4096
 	probePath       = "/robots.txt"
@@ -54,7 +54,8 @@ var (
 	probeMinIntervalPerNode      = 120 * time.Second
 	probeMinIntervalAfterFailure = 30 * time.Second
 	probeRecentFailureWindow     = 10 * time.Minute
-	probeHostBlindWindow         = 30 * time.Minute
+	probeHostRefusalWindow       = time.Hour
+	probeHostBackoff             = 30 * time.Minute
 )
 
 var (
@@ -109,10 +110,10 @@ type (
 	}
 
 	probeHostState struct {
-		windowStart time.Time
-		answers     int
-		refusals    int
-		blindUntil  time.Time
+		refusals  map[string]time.Time
+		updated   time.Time
+		until     time.Time
+		probation bool
 	}
 
 	ProbeThrottle struct {
@@ -327,54 +328,78 @@ func (t *ProbeThrottle) AllowNode(target, node string, now time.Time) bool {
 	return true
 }
 
-// A host that refuses every node without ever answering says nothing about a single node, so its
-// records are dropped while it stays blind; this keeps probe hostile hosts from draining the pool.
-func (t *ProbeThrottle) AllowHostRecord(host string, verdict Verdict, now time.Time) bool {
+// AllowHostRecord applies the same host backoff to both response probe paths.
+func (t *ProbeThrottle) AllowHostRecord(host, node string, verdict Verdict, now time.Time) bool {
+	if host == "" {
+		return true
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	t.ensureMaps()
-	state := t.hosts[host]
-	if state == nil {
-		state = &probeHostState{windowStart: now}
-		t.hosts[host] = state
-	}
-	if now.Sub(state.windowStart) >= probeHostBlindWindow {
-		state.windowStart = now
-		state.answers = 0
-		state.refusals = 0
-	}
 
 	if verdict.Action == VerdictReachable {
-		state.answers++
-		state.refusals = 0
-		state.blindUntil = time.Time{}
+		delete(t.hosts, host)
 		return true
 	}
-	if now.Before(state.blindUntil) {
+	state := t.hosts[host]
+	if state != nil && now.Before(state.until) {
 		return false
 	}
-	if state.answers > 0 {
+	switch verdict.Reason {
+	case ReasonRegionUnavailable, ReasonForbidden, ReasonOriginError, "unknown certificate authority", "certificate hostname mismatch":
+	default:
 		return true
 	}
-	state.refusals++
-	if state.refusals >= probeHostBlindThreshold {
-		state.blindUntil = now.Add(probeHostBlindWindow)
-		return false
+	if node == "" {
+		return true
 	}
-	return true
+
+	t.ensureMaps()
+	if state != nil && !state.until.IsZero() {
+		if state.probation && now.Sub(state.updated) <= probeHostRefusalWindow {
+			state.probation = false
+			state.updated = now
+			state.until = now.Add(probeHostBackoff)
+			return false
+		}
+		delete(t.hosts, host)
+		state = nil
+	}
+	if state == nil {
+		if len(t.hosts) >= probeMaxEntries {
+			for key, item := range t.hosts {
+				if now.Sub(item.updated) > probeHostRefusalWindow {
+					delete(t.hosts, key)
+				}
+			}
+			if len(t.hosts) >= probeMaxEntries {
+				return true
+			}
+		}
+		state = &probeHostState{refusals: make(map[string]time.Time)}
+		t.hosts[host] = state
+	}
+	state.updated = now
+	state.refusals[node] = now
+	for name, at := range state.refusals {
+		if now.Sub(at) > probeHostRefusalWindow {
+			delete(state.refusals, name)
+		}
+	}
+	if len(state.refusals) < probeHostRefusalThreshold {
+		return true
+	}
+	state.refusals = nil
+	state.probation = true
+	state.until = now.Add(probeHostBackoff)
+	return false
 }
 
-// Blind reports a host that refuses every node without ever answering: probing it further
-// only spends the probe budget, so the caller may wait for the blind window to pass.
+// Blind reports whether probing for this host is paused.
 func (t *ProbeThrottle) Blind(host string, now time.Time) bool {
-	if host == "" {
-		return false
-	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	state := t.hosts[host]
-	return state != nil && now.Before(state.blindUntil)
+	return state != nil && now.Before(state.until)
 }
 
 func (t *ProbeThrottle) NoteFailure(target, node string, now time.Time) {
@@ -404,13 +429,6 @@ func (t *ProbeThrottle) trim(now time.Time) {
 		for target, window := range t.targets {
 			if now.Sub(window.start) >= time.Minute {
 				delete(t.targets, target)
-			}
-		}
-	}
-	if len(t.hosts) > probeMaxEntries {
-		for host, state := range t.hosts {
-			if now.Sub(state.windowStart) >= probeHostBlindWindow {
-				delete(t.hosts, host)
 			}
 		}
 	}
