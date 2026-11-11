@@ -18,7 +18,6 @@ import (
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/smart"
-	"github.com/metacubex/mihomo/component/smart/tcpstats"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
@@ -586,7 +585,7 @@ func (s *Smart) dialTCP(ctx context.Context, proxy C.Proxy, metadata *C.Metadata
 	// Carry the raw TCP-connect-to-proxy-server duration on the connection so
 	// wrapTCPConn can log it alongside latency and TTFB.
 	if conn != nil {
-		conn = &tcpTimingConn{Conn: conn, tcpConnectTime: timer.Duration()}
+		conn = &tcpTimingConn{Conn: conn, tcpConnectTime: timer.Duration(), dialStarted: start}
 	}
 
 	return conn, connectTime, nil
@@ -682,9 +681,8 @@ func orderByNamesFrom(names []string, byName map[string]C.Proxy) []C.Proxy {
 type tcpTimingConn struct {
 	C.Conn
 	tcpConnectTime time.Duration
+	dialStarted    time.Time
 }
-
-func (t *tcpTimingConn) TCPConnectTime() time.Duration { return t.tcpConnectTime }
 
 // Upstream exposes the wrapped connection so common.Cast (and thus N.NeedHandshake)
 // can still unwrap through this wrapper to the underlying conn.
@@ -707,8 +705,9 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	// The raw TCP-connect-to-proxy-server duration is attached to the connection
 	// by dialTCP; surface it for the establishment log.
 	var tcpConnectTime time.Duration
-	if tc, ok := c.(interface{ TCPConnectTime() time.Duration }); ok {
-		tcpConnectTime = tc.TCPConnectTime()
+	var dialStarted time.Time
+	if tc, ok := c.(*tcpTimingConn); ok {
+		tcpConnectTime, dialStarted = tc.tcpConnectTime, tc.dialStarted
 	}
 
 	c.AppendToChains(s)
@@ -721,6 +720,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	var firstReadErr atomic.TypedValue[error]
 	var firstReadLatency atomic.Int64
 	var firstReadObserved atomic.Bool
+	var firstWriteElapsed atomic.Int64
 	var closing atomic.Bool
 	// Capture the related-domain prediction before receiving this connection's
 	// feedback; later peer observations must not rewrite its predicted value.
@@ -728,13 +728,14 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	priorBest, _ := s.routeTable.GetBestProxy(key, domain)
 	priorContextOK := s.priorContextMatches(key, domain, priorBest, time.Now())
 
-	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
-			if err != nil {
-				firstReadErr.Store(err)
-			}
-		})
-	}
+	needsHandshake := N.NeedHandshake(c)
+	c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+		if err == nil {
+			firstWriteElapsed.Store(int64(time.Since(start)) + 1)
+		} else if needsHandshake {
+			firstReadErr.Store(err)
+		}
+	})
 
 	c = callback.NewFirstReadCallBackConn(c, func(n int, err error) {
 		firstReadObserved.Store(true)
@@ -765,6 +766,9 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			ttfb = 1
 		}
 		firstReadLatency.Store(ttfb)
+		if !dialStarted.IsZero() {
+			s.confirmStalled(domain, proxy.Name(), dialStarted, time.Now())
+		}
 		s.trace.update(func(data *smartTraceSummary) { data.ttfbMS = append(data.ttfbMS, ttfb) })
 		log.Infoln("[Smart] established key=%s target=%s proxy=%s latency=%dms tcp_connect=%dms ttfb=%dms",
 			key, domain, proxy.Name(), connectTime, tcpConnectTime.Milliseconds(), ttfb)
@@ -843,19 +847,18 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 				log.Debugln("[SmartTrace] close-speed key=%s target=%s proxy=%s speed=%dB/s", key, domain, proxy.Name(), speed)
 			}
 
-			// Collect pkg_loss from TCP stats.
-			// Always update when TCP stats are available — even 0% loss
-			// drives the EMA back toward 0, preventing stale loss from
-			// accumulating indefinitely.
 			if trackerConn, ok := tracker.(net.Conn); ok {
-				stats := tcpstats.GetTCPStats(trackerConn)
-				if stats != nil {
-					lossRate := stats.LossRate()
+				if window, source := s.lossSampler.Sample(trackerConn); window != nil {
+					lossRate := window.LossRate()
 					scoreSample.PkgLoss, scoreSample.HasPkgLoss = lossRate, true
+					var lossEMA float64
 					if exploration {
-						s.routeTable.UpdateExplorationPkgLoss(key, domain, proxy.Name(), lossRate)
+						lossEMA = s.routeTable.UpdateExplorationPkgLoss(key, domain, proxy.Name(), lossRate)
 					} else {
-						s.routeTable.UpdatePkgLoss(key, domain, proxy.Name(), lossRate)
+						lossEMA = s.routeTable.UpdatePkgLoss(key, domain, proxy.Name(), lossRate)
+					}
+					if lossRate >= 0.10 || (lossRate >= 0.05 && lossEMA >= 0.05) {
+						s.noteHighRetransmission(domain, proxy.Name(), source, time.Now())
 					}
 				}
 			}
@@ -885,6 +888,17 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			}
 			s.checkResetByPeer(key, domain, proxy.Name(), readErr)
 			s.checkEarlyDeath(key, domain, proxy.Name(), readErr, firstRead, tracker)
+		}
+
+		firstWrite := firstWriteElapsed.Load()
+		if tracker != nil && metadata.Type != C.INNER && s.store != nil && s.selected == "" &&
+			(s.ctx == nil || s.ctx.Err() == nil) && firstRead == 0 && firstWrite > 0 &&
+			time.Since(start)-time.Duration(firstWrite-1) >= smartStalledDuration &&
+			(metadata.Host == "" || metadata.DstPort == 443) && !s.nodeBlocked(domain, proxy.Name()) {
+			info := tracker.Info()
+			if info.UploadTotal.Load() > 0 && info.DownloadTotal.Load() == 0 {
+				s.pendingFailureAt(smartPendingFailure{key: key, domain: domain, proxy: proxy.Name(), stalled: true}, time.Now())
+			}
 		}
 
 		if tracker != nil && smart.ResponseProbeEligible(metadata, float64(tracker.Info().DownloadTotal.Load())/1024/1024, false) {

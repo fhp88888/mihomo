@@ -71,9 +71,10 @@ type AtomicStatsRecord struct {
 }
 
 type CodeNodeSet struct {
-	Nodes      map[string]int64  `json:"nodes"`
-	FailCounts map[string]int    `json:"fail_counts,omitempty"`
-	NodeHosts  map[string]string `json:"node_hosts,omitempty"`
+	Nodes        map[string]int64  `json:"nodes"`
+	FailCounts   map[string]int    `json:"fail_counts,omitempty"`
+	NodeHosts    map[string]string `json:"node_hosts,omitempty"`
+	BackoffUntil map[string]int64  `json:"backoff_until,omitempty"`
 }
 
 type HostStatus struct {
@@ -1219,9 +1220,29 @@ func (s *Store) GetAllNodesForGroup(group, config string) ([]string, error) {
 	return result, nil
 }
 
+const (
+	HostStatusStalled            = 7
+	HostStatusHighRetransmission = 8
+)
+
+func escalatingHostTTL(count int, initial time.Duration) time.Duration {
+	switch count {
+	case 1:
+		return initial
+	case 2:
+		return 15 * time.Minute
+	case 3:
+		return time.Hour
+	case 4:
+		return 4 * time.Hour
+	default:
+		return HostFailureNodeTTL
+	}
+}
+
 // Host access state ported from Alpha; kept separate from Beta route quality.
 func countsTowardBlock(code int) bool {
-	return code != 1 && code != 2
+	return code != 1 && code != 2 && code != HostStatusStalled && code != HostStatusHighRetransmission
 }
 
 func buildHostStatusView(codes map[int]*CodeNodeSet, now int64, hostFailLimit int) (map[string]int, bool) {
@@ -1441,6 +1462,23 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 		if code == 1 {
 			continue
 		}
+		if code == HostStatusHighRetransmission {
+			for nodeName := range codeSet.FailCounts {
+				expiry := codeSet.BackoffUntil[nodeName]
+				if expiry == 0 {
+					expiry = codeSet.Nodes[nodeName]
+				}
+				if now-expiry > int64(hostStatusRetryAfter.Seconds()) {
+					delete(codeSet.Nodes, nodeName)
+					delete(codeSet.FailCounts, nodeName)
+					delete(codeSet.BackoffUntil, nodeName)
+				}
+			}
+			if len(codeSet.FailCounts) == 0 {
+				delete(hs.Codes, code)
+			}
+			continue
+		}
 		if code == 2 {
 			for nodeName, nodeEntry := range codeSet.Nodes {
 				if nodeEntry != 0 && nodeEntry <= now {
@@ -1476,7 +1514,7 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 	currentCode := -1
 
 	for code, codeSet := range hs.Codes {
-		if codeSet == nil {
+		if codeSet == nil || code == HostStatusStalled || code == HostStatusHighRetransmission {
 			continue
 		}
 		if _, ok := codeSet.Nodes[name]; ok {
@@ -1498,7 +1536,7 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 
 	if !failure && newCode == 0 {
 		for code, codeSet := range hs.Codes {
-			if code == 1 || codeSet == nil {
+			if code == 1 || code == HostStatusHighRetransmission || codeSet == nil {
 				continue
 			}
 			delete(codeSet.Nodes, name)
@@ -1534,12 +1572,12 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 		}
 	}
 
-	if currentCode != -1 && currentCode != newCode {
+	if currentCode != -1 && currentCode != newCode && newCode != HostStatusStalled && newCode != HostStatusHighRetransmission {
 		if newCode > currentCode {
 			goto saveAndReturn
 		}
 		for code, codeSet := range hs.Codes {
-			if code == newCode || codeSet == nil {
+			if code == newCode || code == HostStatusStalled || code == HostStatusHighRetransmission || codeSet == nil {
 				continue
 			}
 			delete(codeSet.Nodes, name)
@@ -1553,7 +1591,9 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 	}
 
 	if failure || newCode == 3 {
-		hs.LastFailure = now
+		if newCode != HostStatusStalled && newCode != HostStatusHighRetransmission {
+			hs.LastFailure = now
+		}
 
 		if hs.Codes[newCode] == nil {
 			hs.Codes[newCode] = &CodeNodeSet{
@@ -1580,16 +1620,7 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 				codeSet.FailCounts[name] = count
 				// a host that keeps rejecting must back off, a short exclusion would break
 				// the per-target node consistency
-				switch {
-				case count == 2:
-					blockTTL = 15 * time.Minute
-				case count == 3:
-					blockTTL = time.Hour
-				case count == 4:
-					blockTTL = 4 * time.Hour
-				case count > 4:
-					blockTTL = HostFailureNodeTTL
-				}
+				blockTTL = escalatingHostTTL(count, blockTTL)
 			}
 			codeSet.Nodes[name] = time.Now().Add(blockTTL).Unix()
 			if codeSet.NodeHosts == nil {
@@ -1613,6 +1644,23 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 			} else {
 				codeSet.FailCounts[name] = count
 			}
+		case HostStatusHighRetransmission:
+			if codeSet.Nodes[name] > now {
+				break
+			}
+			if codeSet.FailCounts == nil {
+				codeSet.FailCounts = make(map[string]int)
+			}
+			codeSet.FailCounts[name]++
+			// Confirmed retransmission starts at the 15-minute tier.
+			blockTTL = escalatingHostTTL(codeSet.FailCounts[name]+1, blockTTL)
+			if codeSet.BackoffUntil == nil {
+				codeSet.BackoffUntil = make(map[string]int64)
+			}
+			codeSet.Nodes[name] = now + int64(blockTTL.Seconds())
+			codeSet.BackoffUntil[name] = codeSet.Nodes[name]
+			failedBlock = true
+
 		case 4, 6:
 			// the repeated strike is confirmed
 			if codeSet.FailCounts != nil {
@@ -1956,6 +2004,7 @@ func (s *Store) RemoveNodesData(group, config string, nodes []string) error {
 					for nodeName := range codeSet.FailCounts {
 						if _, toRemove := nodeSet[nodeName]; toRemove {
 							delete(codeSet.FailCounts, nodeName)
+							delete(codeSet.BackoffUntil, nodeName)
 							changed = true
 						}
 					}

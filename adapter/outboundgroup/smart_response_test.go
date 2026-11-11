@@ -143,7 +143,7 @@ func probeResponse(t *testing.T, s *Smart, p C.Proxy, m *C.Metadata) {
 }
 
 func TestSmartResponseRefusalChangesEligibilityNotQuality(t *testing.T) {
-	bad := newResponseProxy("bad", 403)
+	bad := newResponseProxy("bad", 429)
 	good := newResponseProxy("good", 200)
 	s := newResponseSmart(t, bad, good)
 	m := &C.Metadata{Host: "api.example.com", DstPort: 443, DstIPASN: "13335"}
@@ -194,7 +194,7 @@ func TestSmartResponseRefusalChangesEligibilityNotQuality(t *testing.T) {
 	clone := m.Clone()
 	clone.WildcardTarget = domain
 	clone.SmartTarget = domain
-	s.applyNodeAnswer(clone, bad.Name(), smart.ClassifyResponse(200, nil, nil, time.Now()))
+	s.applyNodeAnswer(clone, bad, smart.ClassifyResponse(200, nil, nil, time.Now()))
 	if len(s.responseCandidates(m, []C.Proxy{bad, good})) != 2 {
 		t.Fatal("successful recheck failed to restore eligibility")
 	}
@@ -252,13 +252,13 @@ func TestSmartResponseUDPAdmissionAndShutdown(t *testing.T) {
 	m := &C.Metadata{Host: "udp.example.com", DstPort: 443}
 	clone := m.Clone()
 	clone.WildcardTarget = routeDomain(m)
-	s.applyNodeAnswer(clone, "bad", smart.ClassifyResponse(403, nil, nil, time.Now()))
+	s.applyNodeAnswer(clone, bad, smart.ClassifyResponse(429, nil, nil, time.Now()))
 	_, _ = s.udpRoute(context.Background(), m)
 	if bad.calls != 0 || good.calls != 1 {
 		t.Fatalf("UDP admission bypass: bad=%d good=%d", bad.calls, good.calls)
 	}
 	// A probe canceled during shutdown must never persist a fresh refusal.
-	p := newResponseProxy("node", 403)
+	p := newResponseProxy("node", 429)
 	started := make(chan struct{})
 	p.wait = func(ctx context.Context) { close(started); <-ctx.Done() }
 	other := newResponseSmart(t, p)
@@ -315,7 +315,7 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 		status int
 		action smart.VerdictAction
 	}{
-		{403, smart.VerdictRecord}, {429, smart.VerdictRecord}, {302, smart.VerdictIgnore}, {200, smart.VerdictReachable},
+		{429, smart.VerdictRecord}, {302, smart.VerdictIgnore}, {403, smart.VerdictReachable}, {200, smart.VerdictReachable},
 	} {
 		status.Store(int32(tc.status))
 		verdict := s.probeVerdict(proxy, host)
@@ -325,7 +325,7 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 		if tc.status == 429 && verdict.TTL != 2*time.Minute {
 			t.Fatal("real Retry-After ignored")
 		}
-		s.applyNodeAnswer(m, proxy.Name(), verdict)
+		s.applyNodeAnswer(m, proxy, verdict)
 		nodes := s.responseCandidates(m, []C.Proxy{proxy, spare})
 		if tc.action == smart.VerdictRecord && (len(nodes) != 1 || nodes[0] != spare) {
 			t.Fatal("real refusal not recorded")
@@ -335,6 +335,26 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 		}
 		if tc.action == smart.VerdictReachable && len(nodes) != 2 {
 			t.Fatal("real success did not recover")
+		}
+	}
+}
+
+func TestSmartResponseRestoresUsableCandidateForBothProtocols(t *testing.T) {
+	live := &udpErrorProxy{stubProxy: &stubProxy{name: "live"}}
+	dead := &recoveryHealthProxy{Proxy: &stubProxy{name: "dead"}}
+	spare := &udpErrorProxy{stubProxy: &stubProxy{name: "spare"}}
+	s := newResponseSmart(t, live, dead, spare)
+	host := "recovery.example"
+	for _, network := range []C.NetWork{C.TCP, C.UDP} {
+		meta := &C.Metadata{Host: host, NetWork: network}
+		s.store.UpdateHostStatus(s.Name(), s.configName, host, meta, live.Name(),
+			s.maxFailedTimes, s.maxFailedTimes, true, true, smart.HostStatusStalled, time.Minute)
+		if got := s.responseCandidates(meta, []C.Proxy{live, spare}); len(got) != 1 || got[0] != spare {
+			t.Fatalf("%v did not apply the transport exclusion", network)
+		}
+		got := s.responseCandidates(meta, []C.Proxy{dead, live})
+		if len(got) != 2 || got[1] != live {
+			t.Fatalf("%v did not restore the only healthy candidate", network)
 		}
 	}
 }

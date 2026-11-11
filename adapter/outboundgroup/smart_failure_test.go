@@ -249,3 +249,63 @@ func TestSmartUDPInterfaceFailureDoesNotPenalizeBest(t *testing.T) {
 		t.Fatalf("UDP best = %q, want %q", got, best.Name())
 	}
 }
+
+func TestSmartStalledExclusionNeedsNewSameHostResponse(t *testing.T) {
+	s := newResponseSmart(t, newResponseProxy("a", 200), newResponseProxy("b", 200))
+	now := time.Now()
+	s.pendingFailureAt(smartPendingFailure{key: "asn", domain: "a.example", proxy: "a", stalled: true}, now)
+	s.confirmFailuresAt("b", now.Add(time.Second))
+	s.confirmStalled("b.example", "b", now.Add(time.Second), now.Add(2*time.Second))
+	s.confirmStalled("a.example", "b", now.Add(-time.Second), now.Add(2*time.Second))
+	if s.nodeBlocked("a.example", "a") {
+		t.Fatal("dial or unrelated first byte confirmed stall")
+	}
+	s.confirmStalled("a.example", "b", now.Add(time.Second), now.Add(2*time.Second))
+	nodes, _ := s.store.GetHostStatus(s.Name(), s.configName, "a.example", s.maxFailedTimes)
+	if nodes["a"] != smart.HostStatusStalled {
+		t.Fatal("new peer connection to the same site did not confirm stall")
+	}
+}
+
+func TestSmartRetransmissionExclusionRequiresDistinctSockets(t *testing.T) {
+	s := newResponseSmart(t, newResponseProxy("a", 200))
+	now := time.Now()
+	s.noteHighRetransmission("a.example", "a", 1, now)
+	s.noteHighRetransmission("a.example", "a", 1, now.Add(time.Second))
+	if s.nodeBlocked("a.example", "a") {
+		t.Fatal("repeated evidence from one socket excluded the node")
+	}
+	s.noteHighRetransmission("a.example", "a", 2, now.Add(2*time.Second))
+	nodes, _ := s.store.GetHostStatus(s.Name(), s.configName, "a.example", s.maxFailedTimes)
+	if nodes["a"] != smart.HostStatusHighRetransmission {
+		t.Fatal("distinct sockets did not confirm high retransmission")
+	}
+}
+
+func TestSmartStalledWitnessUsesDialStart(t *testing.T) {
+	a, b := newResponseProxy("a", 200), newResponseProxy("b", 200)
+	s := newResponseSmart(t, a, b)
+	const domain = "stalled.example"
+	now := time.Now()
+	s.pendingFailureAt(smartPendingFailure{key: "TARGET:" + domain, domain: domain, proxy: a.Name(), stalled: true}, now.Add(-time.Second))
+	for _, tc := range []struct {
+		dialStarted time.Time
+		excluded    bool
+	}{
+		{now.Add(-2 * time.Second), false},
+		{now, true},
+	} {
+		conn := &tcpTimingConn{
+			Conn:        &firstReadResultConn{results: []firstReadResult{{n: 1}}},
+			dialStarted: tc.dialStarted,
+		}
+		wrapped := s.wrapTCPConn(conn, b, &C.Metadata{Host: domain}, 1)
+		if n, err := wrapped.Read(make([]byte, 1)); n != 1 || err != nil {
+			t.Fatalf("invalid witness read: %d, %v", n, err)
+		}
+		_ = wrapped.Close()
+		if s.nodeBlocked(domain, a.Name()) != tc.excluded {
+			t.Fatalf("unexpected exclusion for dial started at %s", tc.dialStarted)
+		}
+	}
+}

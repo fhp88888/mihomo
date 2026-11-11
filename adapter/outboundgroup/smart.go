@@ -21,6 +21,7 @@ import (
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/smart"
+	"github.com/metacubex/mihomo/component/smart/tcpstats"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -75,6 +76,7 @@ type Smart struct {
 	explorationMu     sync.Mutex
 	explorationRoutes map[explorationRouteKey]*businessExplorationState
 	doubtTrials       []time.Time // group-wide business exploration budget
+	lossSampler       tcpstats.LossSampler
 	failureTracker    smartFailureTracker
 	priorModel        smartPriorModel
 	trace             smartTraceWindow
@@ -550,6 +552,7 @@ func (s *Smart) Close() error {
 
 	s.failureTracker.mu.Lock()
 	s.failureTracker.pending = nil
+	s.failureTracker.loss = nil
 	s.failureTracker.mu.Unlock()
 
 	// Final persistence: snapshot remaining dirty cells and force-write

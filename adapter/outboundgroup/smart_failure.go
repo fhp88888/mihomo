@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/component/smart"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -14,6 +16,7 @@ const smartMaxPendingFailures = 256
 type smartPendingFailure struct {
 	key, domain, proxy string
 	udp                bool
+	stalled            bool
 	penalty            float64
 	at                 time.Time
 }
@@ -24,6 +27,7 @@ type smartPendingFailure struct {
 type smartFailureTracker struct {
 	mu      sync.Mutex
 	pending []smartPendingFailure
+	loss    []smartLossStrike
 }
 
 func (f *smartFailureTracker) prune(now time.Time) {
@@ -53,7 +57,7 @@ func (s *Smart) pendingFailureAt(item smartPendingFailure, now time.Time) {
 	f.prune(now)
 	for i := range f.pending {
 		old := &f.pending[i]
-		if old.key == item.key && old.domain == item.domain && old.proxy == item.proxy && old.udp == item.udp {
+		if old.key == item.key && old.domain == item.domain && old.proxy == item.proxy && old.udp == item.udp && old.stalled == item.stalled {
 			old.penalty = math.Max(old.penalty, item.penalty)
 			return
 		}
@@ -82,7 +86,7 @@ func (s *Smart) confirmFailuresAt(proxy string, now time.Time) {
 	f.prune(now)
 	kept := f.pending[:0]
 	for _, item := range f.pending {
-		if !now.After(item.at) {
+		if item.stalled || !now.After(item.at) {
 			kept = append(kept, item)
 			continue
 		}
@@ -101,4 +105,83 @@ func (s *Smart) confirmFailuresAt(proxy string, now time.Time) {
 		f.pending[i] = smartPendingFailure{}
 	}
 	f.pending = kept
+}
+
+const smartStalledDuration = 4 * time.Second
+const smartStalledExclusion = 2 * time.Minute
+const smartLossStrikeWindow = 5 * time.Minute
+
+type smartLossStrike struct {
+	domain, proxy string
+	source        uint64
+	at            time.Time
+}
+
+func (s *Smart) confirmStalled(domain, witness string, started, now time.Time) {
+	if s.store == nil || s.selected != "" || (s.ctx != nil && s.ctx.Err() != nil) {
+		return
+	}
+	f := &s.failureTracker
+	f.mu.Lock()
+	f.prune(now)
+	var confirmed []string
+	kept := f.pending[:0]
+	for _, item := range f.pending {
+		if !item.stalled || item.domain != domain || !started.After(item.at) {
+			kept = append(kept, item)
+		} else if item.proxy != witness {
+			confirmed = append(confirmed, item.proxy)
+		}
+	}
+	for i := len(kept); i < len(f.pending); i++ {
+		f.pending[i] = smartPendingFailure{}
+	}
+	f.pending = kept
+	f.mu.Unlock()
+
+	for _, name := range confirmed {
+		s.store.UpdateHostStatus(s.Name(), s.configName, domain, &C.Metadata{}, name,
+			s.maxFailedTimes, s.maxFailedTimes, true, true, smart.HostStatusStalled, smartStalledExclusion)
+	}
+}
+
+func (s *Smart) noteHighRetransmission(domain, node string, source uint64, now time.Time) {
+	if source == 0 || s.store == nil || s.selected != "" || (s.ctx != nil && s.ctx.Err() != nil) {
+		return
+	}
+	f := &s.failureTracker
+	f.mu.Lock()
+	confirmed := false
+	repeated := false
+	kept := f.loss[:0]
+	for _, strike := range f.loss {
+		if now.Sub(strike.at) >= smartLossStrikeWindow {
+			continue
+		}
+		if strike.domain == domain && strike.proxy == node {
+			if strike.source != source {
+				confirmed = true
+				continue
+			}
+			repeated = true
+		}
+		kept = append(kept, strike)
+	}
+	for i := len(kept); i < len(f.loss); i++ {
+		f.loss[i] = smartLossStrike{}
+	}
+	f.loss = kept
+	if !confirmed && !repeated {
+		if len(f.loss) == smartMaxPendingFailures {
+			copy(f.loss, f.loss[1:])
+			f.loss = f.loss[:len(f.loss)-1]
+		}
+		f.loss = append(f.loss, smartLossStrike{domain: domain, proxy: node, source: source, at: now})
+	}
+	f.mu.Unlock()
+
+	if confirmed {
+		s.store.UpdateHostStatus(s.Name(), s.configName, domain, &C.Metadata{}, node,
+			s.maxFailedTimes, s.maxFailedTimes, true, true, smart.HostStatusHighRetransmission, 0)
+	}
 }

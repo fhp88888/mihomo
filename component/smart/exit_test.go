@@ -1,8 +1,10 @@
 package smart
 
 import (
+	"context"
 	"encoding/json"
 	"github.com/metacubex/bbolt"
+	C "github.com/metacubex/mihomo/constant"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -223,5 +225,64 @@ func TestExitStateClearDoesNotResurrectMemoizedData(t *testing.T) {
 	}
 	if _, ok := store.NodeStateBytes("g", cfg, "a"); ok {
 		t.Fatal("cleared node state resurrected from memory")
+	}
+}
+
+type traceTestNode struct {
+	C.Proxy
+	name string
+}
+
+func (p traceTestNode) Name() string { return p.name }
+
+func (p traceTestNode) TargetExitProbe(context.Context, string, bool) (*ExitProbeResult, error) {
+	return &ExitProbeResult{Region: "JP", Key: p.name}, nil
+}
+
+func TestTargetExitEvidenceFallsBackWhenProbeSlotsAreFull(t *testing.T) {
+	for i := 0; i < exitProbeMaxInflight; i++ {
+		release, ok := TryStartExitProbe()
+		if !ok {
+			t.Fatal("probe slot unavailable before test")
+		}
+		defer release()
+	}
+	w := NewExitWatcher(ExitWatcherOptions{})
+	defer w.Close()
+
+	const host = "restricted.example"
+	now := time.Now()
+	w.Store("a", ExitInfo{Region: "JP", Key: "a"}, now)
+	w.Store("b", ExitInfo{Region: "JP", Key: "b"}, now)
+	w.Store("control", ExitInfo{Region: "US", Key: "control"}, now)
+	w.Note(host, "a")
+	w.Note(host, "b")
+
+	w.ObserveTarget(context.Background(), traceTestNode{name: "control"}, host, host, true)
+	if !w.Suspected(host, "a") {
+		t.Fatal("budget exhaustion dropped the control instead of using its known exit")
+	}
+}
+
+func TestExitBackfillOnlyRunsForTheSuspectedHost(t *testing.T) {
+	w := NewExitWatcher(ExitWatcherOptions{})
+	defer w.Close()
+
+	const host = "restricted.example"
+	now := time.Now()
+	w.Store("a", ExitInfo{Region: "JP", Key: "a"}, now)
+	w.Store("b", ExitInfo{Region: "JP", Key: "b"}, now)
+	w.Store("control", ExitInfo{Region: "US", Key: "control"}, now)
+	w.NoteSuccess(host, "control")
+	w.Note(host, "a")
+	w.Note(host, "b")
+	if !w.Active() {
+		t.Fatal("test needs an active suspicion")
+	}
+	w.Backfill(context.Background(), "unrelated.example", []C.Proxy{traceTestNode{name: "new"}})
+	w.targetMu.Lock()
+	defer w.targetMu.Unlock()
+	if _, tracked := w.targetTrace["unrelated.example"]; tracked {
+		t.Fatal("another site's suspicion triggered backfill")
 	}
 }

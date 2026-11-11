@@ -17,6 +17,13 @@ func attachExitWatcher(t *testing.T, s *Smart) {
 	t.Cleanup(func() { s.cancel(); s.exitWatch.Close() })
 }
 
+func exitTestResponseBody(status int32) []byte {
+	if status == 403 {
+		return []byte("not available in your region")
+	}
+	return nil
+}
+
 func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 	a, b, untried, control := newResponseProxy("a", 403), newResponseProxy("b", 403), newResponseProxy("untried", 200), newResponseProxy("control", 200)
 	nodes := []C.Proxy{a, b, untried, control}
@@ -37,7 +44,7 @@ func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 		s.exitWatch.Store(p.Name(), smart.ExitInfo{Region: region, Key: p.Name()}, time.Now())
 	}
 	verdict := func(p *responseTestProxy) {
-		s.applyNodeAnswer(m, p.Name(), smart.ClassifyResponse(int(p.status.Load()), nil, nil, time.Now()))
+		s.applyNodeAnswer(m, p, smart.ClassifyResponse(int(p.status.Load()), nil, exitTestResponseBody(p.status.Load()), time.Now()))
 	}
 	verdict(control)
 	verdict(a)
@@ -154,21 +161,31 @@ func TestSmartExitProbeReplaysHeldHTTPControl(t *testing.T) {
 	m := &C.Metadata{Host: "api.example.com", DstPort: 443, WildcardTarget: "api.example.com", SmartTarget: "api.example.com"}
 	for _, n := range []C.Proxy{a, b} {
 		s.exitWatch.Store(n.Name(), smart.ExitInfo{Region: "US", Key: n.Name()}, time.Now())
-		s.applyNodeAnswer(m, n.Name(), smart.ClassifyResponse(403, nil, nil, time.Now()))
+		s.applyNodeAnswer(m, n, smart.Verdict{Action: smart.VerdictRecord, Reason: smart.ReasonRegionUnavailable, TTL: time.Minute})
 	}
-	s.applyNodeAnswer(m, p.Name(), smart.ClassifyResponse(200, nil, nil, time.Now()))
-	select {
-	case <-p.started:
-	case <-time.After(time.Second):
-		t.Fatal("HTTP evidence did not request exit info")
+	s.applyNodeAnswer(m, p, smart.ClassifyResponse(200, nil, nil, time.Now()))
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+waitForProbe:
+	for {
+		select {
+		case <-p.started:
+			break waitForProbe
+		case <-retry.C:
+			s.exitWatch.MaybeProbe(s.ctx, p)
+		case <-deadline.C:
+			t.Fatal("HTTP evidence did not request exit info")
+		}
 	}
 	if s.exitWatch.Suspected(routeDomain(m), a.Name()) {
 		t.Fatal("unknown control exit prematurely corroborated restriction")
 	}
 	close(p.release)
-	deadline := time.Now().Add(time.Second)
+	replayDeadline := time.Now().Add(time.Second)
 	for !s.exitWatch.Suspected(routeDomain(m), a.Name()) {
-		if time.Now().After(deadline) {
+		if time.Now().After(replayDeadline) {
 			t.Fatal("held control not replayed")
 		}
 		time.Sleep(time.Millisecond)
@@ -189,9 +206,9 @@ func TestSmartExitDoesNotPoolRateLimitOrChallenge(t *testing.T) {
 				}
 				s.exitWatch.Store(p.Name(), smart.ExitInfo{Region: region, Key: p.Name()}, time.Now())
 			}
-			s.applyNodeAnswer(m, c.Name(), smart.ClassifyResponse(200, nil, nil, time.Now()))
+			s.applyNodeAnswer(m, c, smart.ClassifyResponse(200, nil, nil, time.Now()))
 			for _, p := range []C.Proxy{a, b} {
-				s.applyNodeAnswer(m, p.Name(), smart.Verdict{Action: smart.VerdictRecord, Reason: reason, TTL: time.Minute})
+				s.applyNodeAnswer(m, p, smart.Verdict{Action: smart.VerdictRecord, Reason: reason, TTL: time.Minute})
 			}
 			if s.exitWatch.Active() {
 				t.Fatal("non-regional refusal pooled into exit class")
@@ -221,5 +238,58 @@ func TestSmartExitUDPFallbackSkipsTCPOnlyNode(t *testing.T) {
 	}
 	if udp.calls != 1 {
 		t.Fatal("TCP-only node consumed UDP fallback lease")
+	}
+}
+
+type targetExitTestProxy struct {
+	*responseTestProxy
+	region string
+	probes atomic.Int32
+}
+
+func (p *targetExitTestProxy) TargetExitProbe(_ context.Context, _ string, _ bool) (*smart.ExitProbeResult, error) {
+	p.probes.Add(1)
+	return &smart.ExitProbeResult{Region: p.region, Key: p.Name()}, nil
+}
+
+func TestSmartExitUsesTargetLabelForEvidence(t *testing.T) {
+	a := &targetExitTestProxy{responseTestProxy: newResponseProxy("target-a", 403), region: "JP"}
+	b := &targetExitTestProxy{responseTestProxy: newResponseProxy("target-b", 403), region: "JP"}
+	control := &targetExitTestProxy{responseTestProxy: newResponseProxy("target-control", 200), region: "US"}
+	s := newResponseSmart(t, a, b, control)
+	attachExitWatcher(t, s)
+	host := "target.example"
+	m := &C.Metadata{Host: host, WildcardTarget: host, SmartTarget: host}
+	for _, p := range []*targetExitTestProxy{a, b, control} {
+		s.exitWatch.Store(p.Name(), smart.ExitInfo{Region: "HK", Key: p.Name()}, time.Now())
+	}
+	refusal := smart.Verdict{Action: smart.VerdictRecord, Reason: smart.ReasonRegionUnavailable, TTL: time.Minute}
+	waitForTestExitProbe(t, s, m, a, refusal)
+	waitForTestExitProbe(t, s, m, b, refusal)
+	waitForTestExitProbe(t, s, m, control, smart.Verdict{Action: smart.VerdictReachable, ControlSuccess: true})
+	deadline := time.Now().Add(time.Second)
+	for !s.exitWatch.Suspected(host, a.Name()) {
+		if time.Now().After(deadline) {
+			t.Fatal("target exit labels did not establish regional suspicion")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s.exitWatch.Suspected(host, control.Name()) || s.exitWatch.Suspected("other.example", a.Name()) {
+		t.Fatal("suspicion leaked to another exit or site")
+	}
+}
+
+func waitForTestExitProbe(t *testing.T, s *Smart, metadata *C.Metadata, p *targetExitTestProxy, verdict smart.Verdict) {
+	t.Helper()
+	s.applyNodeAnswer(metadata, p, verdict)
+	deadline := time.Now().Add(3 * time.Second)
+	for p.probes.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("target trace did not run")
+		}
+		time.Sleep(100 * time.Millisecond)
+		if p.probes.Load() == 0 {
+			s.exitWatch.ObserveTarget(s.ctx, p, routeDomain(metadata), metadata.Host, verdict.ControlSuccess)
+		}
 	}
 }

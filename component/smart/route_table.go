@@ -1215,16 +1215,16 @@ func (rt *RouteTable) updateTTFB(key, domain, proxy string, ttfb int64, explorat
 }
 
 // UpdatePkgLoss updates the EMA packet loss for a (key, domain, proxy) triple.
-func (rt *RouteTable) UpdatePkgLoss(key, domain, proxy string, loss float64) {
-	rt.updatePkgLoss(key, domain, proxy, loss, false)
+func (rt *RouteTable) UpdatePkgLoss(key, domain, proxy string, loss float64) float64 {
+	return rt.updatePkgLoss(key, domain, proxy, loss, false)
 }
 
 // UpdateExplorationPkgLoss weights challenger observations 2:1 toward history.
-func (rt *RouteTable) UpdateExplorationPkgLoss(key, domain, proxy string, loss float64) {
-	rt.updatePkgLoss(key, domain, proxy, loss, true)
+func (rt *RouteTable) UpdateExplorationPkgLoss(key, domain, proxy string, loss float64) float64 {
+	return rt.updatePkgLoss(key, domain, proxy, loss, true)
 }
 
-func (rt *RouteTable) updatePkgLoss(key, domain, proxy string, loss float64, exploration bool) {
+func (rt *RouteTable) updatePkgLoss(key, domain, proxy string, loss float64, exploration bool) float64 {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	row := rt.getOrCreateRow(key)
@@ -1236,6 +1236,7 @@ func (rt *RouteTable) updatePkgLoss(key, domain, proxy string, loss float64, exp
 	rt.touchDomainLRU(row, domain)
 	row.lastUsed = time.Now().Unix()
 	rt.touchLRU(key)
+	return cell.PkgLoss
 }
 
 // UpdateSpeed updates the EMA speed for a (key, domain, proxy) triple.
