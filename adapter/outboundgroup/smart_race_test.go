@@ -36,12 +36,16 @@ func (p *nilPacketProxy) ListenPacketContext(context.Context, *C.Metadata) (C.Pa
 
 type udpErrorProxy struct {
 	*stubProxy
+	err   error
 	calls int
 }
 
 func (p *udpErrorProxy) SupportUDP() bool { return true }
 func (p *udpErrorProxy) ListenPacketContext(context.Context, *C.Metadata) (C.PacketConn, error) {
 	p.calls++
+	if p.err != nil {
+		return nil, p.err
+	}
 	return nil, errors.New("udp dial failed")
 }
 

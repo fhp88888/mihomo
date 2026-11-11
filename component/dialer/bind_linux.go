@@ -2,9 +2,12 @@ package dialer
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"syscall"
+
+	"github.com/metacubex/mihomo/component/iface"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,6 +22,9 @@ func bindControl(ifaceName string) controlFn {
 		var innerErr error
 		err = c.Control(func(fd uintptr) {
 			innerErr = unix.BindToDevice(int(fd), ifaceName)
+			if innerErr == unix.ENODEV {
+				innerErr = fmt.Errorf("%w: %w", iface.ErrIfaceNotFound, innerErr)
+			}
 		})
 
 		if innerErr != nil {

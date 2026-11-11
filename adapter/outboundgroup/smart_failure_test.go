@@ -2,11 +2,17 @@ package outboundgroup
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -143,5 +149,103 @@ func TestSmartFailureOtherGroupCannotConfirm(t *testing.T) {
 	}
 	if len(a.failureTracker.pending) != 1 {
 		t.Fatal("cross group observation changed pending")
+	}
+}
+
+type missingInterfaceDialer struct{}
+
+func (missingInterfaceDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.Join(iface.ErrIfaceNotFound, iface.ErrIfaceNotFound)
+}
+
+func (missingInterfaceDialer) ListenPacket(context.Context, string, string, netip.AddrPort) (net.PacketConn, error) {
+	return nil, iface.ErrIfaceNotFound
+}
+
+func TestSmartInterfaceFailurePreservesBestAfterRecovery(t *testing.T) {
+	s := failureTestSmart()
+	m := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 443}
+	key, domain := routeKey(m), routeDomain(m)
+	opt := outbound.BasicOption{DialerForAPI: missingInterfaceDialer{}}
+	const uuid = "0023cdf6-e2ab-4a2e-86e4-348c469d45ce"
+	ss, err := outbound.NewShadowSocks(outbound.ShadowSocksOption{
+		BasicOption: opt, Name: "ss", Server: "192.0.2.2", Port: 443,
+		Cipher: "aes-128-gcm", Password: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmess, err := outbound.NewVmess(outbound.VmessOption{
+		BasicOption: opt, Name: "vmess", Server: "192.0.2.2", Port: 443,
+		Cipher: "auto", UUID: uuid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vless, err := outbound.NewVless(outbound.VlessOption{
+		BasicOption: opt, Name: "vless", Server: "192.0.2.2", Port: 443, UUID: uuid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.routeTable.SetBestProxyAndTCPProbed(key, domain, ss.Name())
+	nodes := []C.ProxyAdapter{ss, vmess, vless}
+	for _, node := range nodes {
+		_, _, err := s.dialTCP(context.Background(), adapter.NewProxy(node), m, key)
+		if !errors.Is(err, iface.ErrIfaceNotFound) {
+			t.Errorf("%s lost the interface error: %v", node.Name(), err)
+		}
+	}
+	witness := &stubProxy{name: "witness", dial: businessExplorationStubDial}
+	conn, _, err := s.dialTCP(context.Background(), witness, m, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	for _, node := range nodes {
+		if got := s.routeTable.ProxyFailedCount(key, domain, node.Name()); got != 0 {
+			t.Errorf("%s failure count = %v, want 0", node.Name(), got)
+		}
+	}
+	if best, _ := s.routeTable.GetBestProxy(key, domain); best != ss.Name() {
+		t.Fatalf("best = %q, want %q", best, ss.Name())
+	}
+	conn, err = s.raceAndWrap(context.Background(), m, key, domain,
+		[]C.Proxy{adapter.NewProxy(ss), witness}, smartFirstDialWindow, nil, ss.Name())
+	if err != nil || conn == nil {
+		t.Fatalf("healthy TCP fallback failed: %v", err)
+	}
+	conn.Close()
+	if best, _ := s.routeTable.GetBestProxy(key, domain); best != witness.Name() {
+		t.Fatalf("fallback best = %q, want %q", best, witness.Name())
+	}
+}
+
+func TestSmartUDPInterfaceFailureDoesNotPenalizeBest(t *testing.T) {
+	best := &udpErrorProxy{
+		stubProxy: &stubProxy{name: "best", delay: 1},
+		err:       fmt.Errorf("packet listen: %w", iface.ErrIfaceNotFound),
+	}
+	fallback := &udpErrorProxy{stubProxy: &stubProxy{name: "fallback", delay: 2}}
+	base := NewGroupBase(GroupBaseOption{Name: "smart", Type: C.Smart})
+	base.providerProxies = []C.Proxy{best, fallback}
+	rt := smart.NewRouteTable(10)
+	s := &Smart{GroupBase: base, testUrl: "test", routeTable: rt}
+	m := &C.Metadata{Host: "example.com"}
+	key, domain := routeKey(m), routeDomain(m)
+	rt.SetUDPBestProxy(key, domain, best.Name(), true)
+
+	if _, err := s.udpRoute(context.Background(), m); err == nil {
+		t.Fatal("expected both UDP nodes to fail")
+	}
+	if best.calls != 1 || fallback.calls != 1 {
+		t.Fatalf("dial attempts = (%d, %d), want (1, 1)", best.calls, fallback.calls)
+	}
+	s.confirmFailures("witness")
+	if got := rt.ProxyFailedCount(key, domain, best.Name()); got != 0 {
+		t.Fatalf("failure count = %v, want 0", got)
+	}
+	if got, _ := rt.GetUDPBestProxyIfFresh(key, domain, time.Minute); got != best.Name() {
+		t.Fatalf("UDP best = %q, want %q", got, best.Name())
 	}
 }
