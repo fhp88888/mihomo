@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/common/utils"
@@ -16,13 +17,13 @@ type recoveryHealthProxy struct {
 	C.Proxy
 	healthy       atomic.Bool
 	checks        atomic.Int32
-	recoverHealth bool
+	recoverHealth atomic.Bool
 }
 
 func (p *recoveryHealthProxy) AliveForTestUrl(string) bool { return p.healthy.Load() }
 func (p *recoveryHealthProxy) URLTest(context.Context, string, utils.IntRanges[uint16]) (uint16, error) {
 	p.checks.Add(1)
-	p.healthy.Store(p.recoverHealth)
+	p.healthy.Store(p.recoverHealth.Load())
 	return 1, nil
 }
 
@@ -30,7 +31,8 @@ func TestSmartProviderHealthRecoveryPreservesHealthAdmission(t *testing.T) {
 	for _, recoverHealth := range []bool{false, true} {
 		t.Run(fmt.Sprintf("recover=%t", recoverHealth), func(t *testing.T) {
 			var dials atomic.Int32
-			node := &recoveryHealthProxy{Proxy: &stubProxy{name: "node", dial: func(context.Context, *C.Metadata) (C.Conn, error) { dials.Add(1); return &stubConn{}, nil }}, recoverHealth: recoverHealth}
+			node := &recoveryHealthProxy{Proxy: &stubProxy{name: "node", dial: func(context.Context, *C.Metadata) (C.Conn, error) { dials.Add(1); return &stubConn{}, nil }}}
+			node.recoverHealth.Store(recoverHealth)
 			hc := provider.NewHealthCheck([]C.Proxy{node}, "test", 1000, 0, false, nil)
 			pd, err := provider.NewCompatibleProvider("shared", []C.Proxy{node}, hc)
 			if err != nil {
@@ -74,11 +76,49 @@ func TestSmartProviderHealthRecoveryPreservesHealthAdmission(t *testing.T) {
 	}
 }
 
+func TestSmartResumesAfterProviderNetworkEvent(t *testing.T) {
+	var dials atomic.Int32
+	node := &recoveryHealthProxy{Proxy: &stubProxy{name: "node", dial: func(context.Context, *C.Metadata) (C.Conn, error) {
+		dials.Add(1)
+		return &stubConn{}, nil
+	}}}
+	proxies := []C.Proxy{node}
+	pd, err := provider.NewCompatibleProvider("shared", proxies, provider.NewHealthCheck(proxies, "test", 1000, 0, false, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pd.Close()
+	s, _, pc := newBestRaceSmart()
+	defer pc.Close()
+	s.GroupBase = NewGroupBase(GroupBaseOption{Name: "smart", Type: C.Smart, Providers: []P.ProxyProvider{pd}})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	metadata := &C.Metadata{Host: "example.com"}
+
+	if conn, err := s.tcpRoute(ctx, metadata); err == nil || conn != nil {
+		t.Fatal("offline node admitted")
+	}
+	node.recoverHealth.Store(true)
+	if conn, err := s.tcpRoute(ctx, metadata); err == nil || conn != nil {
+		t.Fatal("traffic alone bypassed the provider's backoff")
+	}
+	pd.OnNetworkAvailable()
+	conn, err := s.tcpRoute(ctx, metadata)
+	if err != nil || conn == nil {
+		t.Fatalf("routing did not resume after the network event: %v", err)
+	}
+	_ = conn.Close()
+	if node.checks.Load() != 2 || dials.Load() != 1 {
+		t.Fatalf("checks=%d, dials=%d, want two checks and one business dial", node.checks.Load(), dials.Load())
+	}
+}
+
 func TestSmartUDPProviderHealthRecoveryPreservesHealthAdmission(t *testing.T) {
 	for _, recoverHealth := range []bool{false, true} {
 		t.Run(fmt.Sprintf("recover=%t", recoverHealth), func(t *testing.T) {
 			udp := &udpErrorProxy{stubProxy: &stubProxy{name: "udp"}}
-			node := &recoveryHealthProxy{Proxy: udp, recoverHealth: recoverHealth}
+			node := &recoveryHealthProxy{Proxy: udp}
+			node.recoverHealth.Store(recoverHealth)
 			hc := provider.NewHealthCheck([]C.Proxy{node}, "test", 1000, 0, false, nil)
 			pd, err := provider.NewCompatibleProvider("shared-udp", []C.Proxy{node}, hc)
 			if err != nil {

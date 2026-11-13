@@ -133,20 +133,8 @@ func (hc *HealthCheck) touch() {
 
 func (hc *HealthCheck) check() {
 	hc.mu.Lock()
-	urls := make([]string, 0, len(hc.extra)+1)
-	urls = append(urls, hc.url)
-	for url := range hc.extra {
-		urls = append(urls, url)
-	}
+	done := hc.startChecksLocked()
 	hc.mu.Unlock()
-	// Launch through the same scheduler as recovery; do not let a slow default
-	// URL prevent another URL's check from starting.
-	var done []<-chan struct{}
-	for _, url := range urls {
-		if ch := hc.requestCheck(url, false); ch != nil {
-			done = append(done, ch)
-		}
-	}
 	for _, ch := range done {
 		select {
 		case <-ch:
@@ -156,7 +144,20 @@ func (hc *HealthCheck) check() {
 	}
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, proxies []C.Proxy) {
+func (hc *HealthCheck) startChecksLocked() []<-chan struct{} {
+	var done []<-chan struct{}
+	if ch := hc.requestCheckLocked(hc.url, false); ch != nil {
+		done = append(done, ch)
+	}
+	for url := range hc.extra {
+		if ch := hc.requestCheckLocked(url, false); ch != nil {
+			done = append(done, ch)
+		}
+	}
+	return done
+}
+
+func (hc *HealthCheck) execute(parent context.Context, b *errgroup.Group, url, uid string, option *extraOption, proxies []C.Proxy) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -169,6 +170,9 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 	}
 
 	for _, proxy := range proxies {
+		if parent.Err() != nil {
+			break
+		}
 		p := proxy
 		b.Go(func() error {
 			// The shared budget includes all automatic provider checks. Acquire
@@ -176,10 +180,13 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 			select {
 			case healthCheckBudget <- struct{}{}:
 				defer func() { <-healthCheckBudget }()
-			case <-hc.ctx.Done():
+			case <-parent.Done():
 				return nil
 			}
-			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
+			if parent.Err() != nil {
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(parent, hc.timeout)
 			defer cancel()
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 			_, _ = p.URLTest(ctx, url, expectedStatus)

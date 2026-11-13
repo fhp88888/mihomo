@@ -73,6 +73,10 @@ func (bp *baseProvider) RecoverHealthCheck(ctx context.Context, url string, name
 	return bp.healthCheck.recover(ctx, url, names...)
 }
 
+func (bp *baseProvider) OnNetworkAvailable() {
+	bp.healthCheck.onNetworkAvailable()
+}
+
 func (bp *baseProvider) HealthCheck() {
 	bp.healthCheck.check()
 }

@@ -124,7 +124,7 @@ func (t tunnel) Proxies() map[string]C.Proxy {
 }
 
 func (t tunnel) Providers() map[string]P.ProxyProvider {
-	return providers
+	return Providers()
 }
 
 func (t tunnel) RuleProviders() map[string]P.RuleProvider {
@@ -221,6 +221,8 @@ func Proxies() map[string]C.Proxy {
 
 // Providers return all compatible providers
 func Providers() map[string]P.ProxyProvider {
+	configMux.RLock()
+	defer configMux.RUnlock()
 	return providers
 }
 
