@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -40,7 +41,7 @@ var InterfaceName = "Meta"
 var EnforceBindInterface = false
 
 type Listener struct {
-	closed  bool
+	closed  atomic.Bool
 	options LC.Tun
 	handler *ListenerHandler
 	tunName string
@@ -324,7 +325,6 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		DisableICMPForwarding: options.DisableICMPForwarding,
 	}
 	l = &Listener{
-		closed:  false,
 		options: options,
 		handler: handler,
 		tunName: tunName,
@@ -363,7 +363,11 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
+		listener := l
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
+			if listener.closed.Load() {
+				return
+			}
 			if defaultInterface != nil {
 				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
 			} else {
@@ -371,6 +375,13 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			}
 			iface.FlushCache()
 			resolver.ResetConnection() // reset resolver's connection after default interface changed
+			if defaultInterface != nil && defaultInterface.Name != listener.tunName {
+				for _, provider := range rpTunnel.Providers() {
+					if recovery, ok := provider.(interface{ OnNetworkAvailable() }); ok {
+						recovery.OnNetworkAvailable()
+					}
+				}
+			}
 		})
 		err = defaultInterfaceMonitor.Start()
 		if err != nil {
@@ -675,7 +686,7 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 }
 
 func (l *Listener) Close() error {
-	l.closed = true
+	l.closed.Store(true)
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)

@@ -24,6 +24,7 @@ type healthCheckTask struct {
 	delay        time.Duration
 	lastFinished time.Time
 	timer        *time.Timer
+	cancel       context.CancelFunc
 }
 
 // taskInputLocked snapshots mutable provider configuration. Recovery is scoped
@@ -94,6 +95,26 @@ func (hc *HealthCheck) recover(ctx context.Context, url string, scope ...string)
 func (hc *HealthCheck) requestCheck(url string, recovery bool, scope ...string) <-chan struct{} {
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
+	return hc.requestCheckLocked(url, recovery, scope...)
+}
+
+func (hc *HealthCheck) onNetworkAvailable() {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if hc.closed {
+		return
+	}
+	for _, task := range hc.tasks {
+		hc.resetRetryLocked(task)
+		task.lastFinished = time.Time{}
+		if task.cancel != nil {
+			task.cancel()
+		}
+	}
+	hc.startChecksLocked()
+}
+
+func (hc *HealthCheck) requestCheckLocked(url string, recovery bool, scope ...string) <-chan struct{} {
 	if hc.closed || url == "" {
 		return nil
 	}
@@ -140,8 +161,7 @@ func (hc *HealthCheck) requestCheck(url string, recovery bool, scope ...string) 
 		// Start its backoff instead of issuing an immediate duplicate check.
 		if task.done == nil && time.Since(task.lastFinished) < time.Second {
 			task.delay = hc.retryInitial
-			task.next = task.lastFinished.Add(task.delay)
-			task.timer = time.AfterFunc(time.Until(task.next), func() { hc.requestCheck(url, false) })
+			hc.scheduleRetryLocked(url, task, task.lastFinished.Add(task.delay))
 		}
 	}
 	if task.done != nil {
@@ -167,24 +187,38 @@ func (hc *HealthCheck) startTaskLocked(url string, task *healthCheckTask, proxie
 		task.timer = nil
 	}
 	task.done = make(chan struct{})
+	ctx, cancel := context.WithCancel(hc.ctx)
+	task.cancel = cancel
 	hc.wg.Add(1)
 	go func() {
 		defer hc.wg.Done()
-		b := new(errgroup.Group)
-		b.SetLimit(10)
-		hc.execute(b, url, "scheduled", option, proxies)
-		_ = b.Wait()
-		hc.mu.Lock()
+		for {
+			b := new(errgroup.Group)
+			b.SetLimit(10)
+			hc.execute(ctx, b, url, "scheduled", option, proxies)
+			_ = b.Wait()
+			hc.mu.Lock()
+			restart := ctx.Err() != nil && !hc.closed
+			cancel()
+			current, currentOption, _ := hc.taskInputLocked(url)
+			if !restart || len(current) == 0 {
+				if hc.closed || len(current) == 0 || recoveryScopesHealthy(task, current, url) {
+					hc.resetRecoveryLocked(task)
+				}
+				break
+			}
+			// Join the canceled batch before restarting so its results cannot
+			// overtake the new check. Keep existing waiters on the same task.
+			ctx, cancel = context.WithCancel(hc.ctx)
+			task.cancel = cancel
+			hc.mu.Unlock()
+			proxies, option = current, currentOption
+		}
 		defer hc.mu.Unlock()
 		task.lastFinished = time.Now()
 		close(task.done)
 		task.done = nil
-		// Re-read the current provider/filter set before deciding to retry.
-		current, _, _ := hc.taskInputLocked(url)
-		if hc.closed || len(current) == 0 || recoveryScopesHealthy(task, current, url) {
-			hc.resetRecoveryLocked(task)
-			return
-		}
+		task.cancel = nil
 		if !task.recovering {
 			return
 		}
@@ -193,21 +227,37 @@ func (hc *HealthCheck) startTaskLocked(url string, task *healthCheckTask, proxie
 		} else {
 			task.delay = nextHealthRetryDelay(task.delay, hc.retryMaximum)
 		}
-		task.next = task.lastFinished.Add(task.delay)
-		task.timer = time.AfterFunc(task.delay, func() { hc.requestCheck(url, false) })
+		hc.scheduleRetryLocked(url, task, task.lastFinished.Add(task.delay))
 	}()
 	return task.done
 }
 
 func (hc *HealthCheck) resetRecoveryLocked(task *healthCheckTask) {
+	hc.resetRetryLocked(task)
+	task.scopes = nil
+	task.recovering = false
+}
+
+func (hc *HealthCheck) resetRetryLocked(task *healthCheckTask) {
 	if task.timer != nil {
 		task.timer.Stop()
 		task.timer = nil
 	}
-	task.scopes = nil
-	task.recovering = false
 	task.delay = 0
 	task.next = time.Time{}
+}
+
+func (hc *HealthCheck) scheduleRetryLocked(url string, task *healthCheckTask, next time.Time) {
+	task.next = next
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(next), func() {
+		hc.mu.Lock()
+		defer hc.mu.Unlock()
+		if task.timer == timer {
+			hc.requestCheckLocked(url, false)
+		}
+	})
+	task.timer = timer
 }
 
 func nextHealthRetryDelay(delay, maximum time.Duration) time.Duration {

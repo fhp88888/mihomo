@@ -106,6 +106,150 @@ func TestHealthRecoveryUsesRecentPeriodicResult(t *testing.T) {
 	}
 }
 
+func TestNetworkAvailableWakesHealthRecoveryInBackoff(t *testing.T) {
+	var online atomic.Bool
+	var calls atomic.Int32
+	p := &healthTestProxy{name: "p", test: func(context.Context, string) bool {
+		calls.Add(1)
+		return online.Load()
+	}}
+	hc := NewHealthCheck([]C.Proxy{p}, "url", 1000, 0, false, nil)
+	hc.retryInitial, hc.retryMaximum = time.Hour, time.Hour
+	defer hc.close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := hc.recover(ctx, "url"); err != nil {
+		t.Fatal(err)
+	}
+	online.Store(true)
+	if err := hc.recover(ctx, "url"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 || p.AliveForTestUrl("url") {
+		t.Fatal("ordinary traffic bypassed backoff")
+	}
+
+	hc.onNetworkAvailable()
+	if err := hc.recover(ctx, "url"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 || !p.AliveForTestUrl("url") {
+		t.Fatal("network event did not trigger a fresh check")
+	}
+	hc.close()
+	hc.onNetworkAvailable()
+	if calls.Load() != 2 {
+		t.Fatal("a closed task was restarted")
+	}
+}
+
+func TestNetworkAvailableCancelsRunningCheckAndRestartsIt(t *testing.T) {
+	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var calls atomic.Int32
+	p := &healthTestProxy{name: "p", test: func(ctx context.Context, _ string) bool {
+		if calls.Add(1) != 1 {
+			return true
+		}
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		select {
+		case <-release:
+		case <-time.After(time.Second):
+		}
+		return false
+	}}
+	hc := NewHealthCheck([]C.Proxy{p}, "url", 5000, 0, false, nil)
+	hc.retryInitial, hc.retryMaximum = time.Hour, time.Hour
+	defer hc.close()
+	done := hc.requestCheck("url", true, "p")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("initial check did not start")
+	}
+	hc.onNetworkAvailable()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("network event did not cancel the running check")
+	}
+	for i := 0; i < 10; i++ {
+		hc.onNetworkAvailable()
+		if joined := hc.requestCheck("url", true, "p"); joined != done {
+			t.Fatal("recovery did not join the running task")
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatal("fresh check overlapped the canceled check")
+	}
+	release <- struct{}{}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("fresh check did not complete")
+	}
+	if calls.Load() != 2 || !p.AliveForTestUrl("url") {
+		t.Fatal("waiters were released without a fresh successful result")
+	}
+}
+
+func TestNetworkAvailableRunsAllRegisteredChecks(t *testing.T) {
+	var calls atomic.Int32
+	p := &healthTestProxy{name: "p", test: func(context.Context, string) bool {
+		calls.Add(1)
+		return true
+	}}
+	hc := NewHealthCheck([]C.Proxy{p}, "default", 1000, 0, false, nil)
+	defer hc.close()
+	hc.registerHealthCheckTask("extra", nil, "^p$", 0)
+	hc.check()
+	if calls.Load() != 2 {
+		t.Fatal("expected one check per registered URL")
+	}
+	hc.onNetworkAvailable()
+	hc.check() // Join the network-triggered checks, or use their fresh result.
+	if calls.Load() != 4 {
+		t.Fatal("the network event did not recheck both healthy URLs exactly once")
+	}
+}
+
+func TestNetworkAvailableResetsFailedCheckBackoff(t *testing.T) {
+	var calls atomic.Int32
+	p := &healthTestProxy{name: "p", test: func(context.Context, string) bool {
+		calls.Add(1)
+		return false
+	}}
+	hc := NewHealthCheck([]C.Proxy{p}, "url", 1000, 0, false, nil)
+	hc.retryInitial, hc.retryMaximum = time.Hour, 4*time.Hour
+	defer hc.close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := hc.recover(ctx, "url"); err != nil {
+		t.Fatal(err)
+	}
+	hc.mu.Lock()
+	task := hc.tasks["url"]
+	hc.resetRetryLocked(task)
+	task.delay = 2 * hc.retryInitial
+	hc.scheduleRetryLocked("url", task, time.Now().Add(task.delay))
+	hc.mu.Unlock()
+	hc.onNetworkAvailable()
+	for i := 0; i < 10; i++ {
+		if err := hc.recover(ctx, "url"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if calls.Load() != 2 || task.delay != hc.retryInitial || task.timer == nil {
+		t.Fatalf("calls=%d delay=%v timer=%t, want one new attempt followed by backoff",
+			calls.Load(), task.delay, task.timer != nil)
+	}
+}
+
 func TestHealthRecoveryRetriesWithoutTrafficAndResets(t *testing.T) {
 	checks := make(chan time.Time, 10)
 	var calls atomic.Int32
