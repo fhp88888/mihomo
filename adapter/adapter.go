@@ -17,7 +17,6 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
-	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -415,13 +414,13 @@ func readBodySnippet(body io.Reader, limit int, wait time.Duration) []byte {
 
 // ExitProbe asks the trace endpoints through this node where its traffic lands, trying
 // the fallbacks until one answers; the address serves the ASN lookup and is never returned.
-func (p *Proxy) ExitProbe(ctx context.Context, wantASN bool) (*smart.ExitProbeResult, error) {
+func (p *Proxy) ExitProbe(ctx context.Context) (*smart.ExitProbeResult, error) {
 	var lastErr error
 	for _, rawURL := range smart.ExitTraceURLs {
 		if ctx.Err() != nil {
 			break
 		}
-		result, err := p.exitProbe(ctx, rawURL, wantASN, false)
+		result, err := p.exitProbe(ctx, rawURL, false)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", rawURL, err)
 			continue
@@ -434,12 +433,12 @@ func (p *Proxy) ExitProbe(ctx context.Context, wantASN bool) (*smart.ExitProbeRe
 	return nil, lastErr
 }
 
-func (p *Proxy) TargetExitProbe(ctx context.Context, host string, wantASN bool) (*smart.ExitProbeResult, error) {
+func (p *Proxy) TargetExitProbe(ctx context.Context, host string) (*smart.ExitProbeResult, error) {
 	target := url.URL{Scheme: "https", Host: host, Path: "/cdn-cgi/trace"}
-	return p.exitProbe(ctx, target.String(), wantASN, true)
+	return p.exitProbe(ctx, target.String(), true)
 }
 
-func (p *Proxy) exitProbe(ctx context.Context, rawURL string, wantASN, targetTrace bool) (*smart.ExitProbeResult, error) {
+func (p *Proxy) exitProbe(ctx context.Context, rawURL string, targetTrace bool) (*smart.ExitProbeResult, error) {
 	header := http.Header{}
 	header.Set("Accept-Encoding", "identity")
 
@@ -480,13 +479,6 @@ func (p *Proxy) exitProbe(ctx context.Context, rawURL string, wantASN, targetTra
 	result := &smart.ExitProbeResult{Region: region}
 	if ip.IsValid() {
 		result.Key = smart.ExitKey(ip)
-	}
-	if wantASN && ip.IsValid() {
-		// ASNInstance stops the process without a loadable database, so Verify guards it
-		if path := C.Path.ASN(); path != "" && mmdb.Verify(path) {
-			asn, _ := mmdb.ASNInstance().LookupASN(ip.AsSlice())
-			result.ASN = asn
-		}
 	}
 	return result, nil
 }

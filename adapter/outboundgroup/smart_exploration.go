@@ -134,7 +134,7 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 func (s *Smart) explorationWorthRisk(key, domain, bestName, challengerName string) bool {
 	best, bestOK := s.routeTable.ProxyTTFBPrior(key, domain, bestName)
 	// Unrelated destinations are not evidence against a proxy's first trial on
-	// this route family. Use route-family / ASN evidence when it exists.
+	// this route family. Use nearby hostname evidence when it exists.
 	challenger, challengerOK := s.routeTable.SimilarTTFBPrior(key, domain, challengerName)
 	if !bestOK || !challengerOK {
 		return true

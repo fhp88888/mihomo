@@ -36,18 +36,22 @@ func TestSmartRestoreFiltersLiveSetBeforeApplyingCellCapacity(t *testing.T) {
 		}
 		ops = append(ops, smart.StoreOperation{Type: kind, Group: s.Name(), Config: s.configName, Target: key, Data: data})
 	}
-	put(smart.OpSaveRouteMeta, smart.RouteTableMetaKey, smart.PersistedTable{Rows: []string{"TARGET:old", "ASN:1", "ASN:2"}})
-	for _, key := range []string{"TARGET:old", "ASN:1", "ASN:2", "ASN:stale"} {
+	put(smart.OpSaveRouteMeta, smart.RouteTableMetaKey, smart.PersistedTable{Rows: []string{"old.test", "one.test", "two.test"}})
+	for _, key := range []string{"old.test", "one.test", "two.test", "stale.test"} {
 		pr := smart.PersistedRow{Domains: make(map[string]smart.PersistedDomain)}
 		for d := 0; d < 55; d++ {
-			domain := fmt.Sprintf("d%03d.example.com", d)
-			pr.Domains[domain] = smart.PersistedDomain{TCPBestProxy: "p00"}
-			for p := 0; p < 14; p++ {
-				put(smart.OpSaveRoute, fmt.Sprintf("%s/%s/p%02d", key, domain, p), smart.PersistedCell{TTFB: 123, HasTTFBSample: true})
+			domain := fmt.Sprintf("d%03d.%s", d, key)
+			pd := smart.PersistedDomain{TCPBestProxy: "p00"}
+			for p := 0; p < smart.MaxProxyCellsPerDomain; p++ {
+				name := fmt.Sprintf("p%02d", p)
+				pd.Proxies = append(pd.Proxies, name)
+				put(smart.OpSaveRoute, key+"/"+domain+"/"+name, smart.PersistedCell{TTFB: 123, HasTTFBSample: true})
 			}
+			pr.Domains[domain] = pd
+			put(smart.OpSaveRoute, key+"/"+domain+"/evicted", smart.PersistedCell{TTFB: 999, HasTTFBSample: true})
 		}
 		put(smart.OpSaveRouteMeta, key, pr)
-		put(smart.OpSaveRoute, key+"/evicted.example.com/p00", smart.PersistedCell{TTFB: 999, HasTTFBSample: true})
+		put(smart.OpSaveRoute, key+"/evicted."+key+"/p00", smart.PersistedCell{TTFB: 999, HasTTFBSample: true})
 	}
 	if err := s.store.BatchSave(ops); err != nil {
 		t.Fatal(err)
@@ -60,17 +64,17 @@ func TestSmartRestoreFiltersLiveSetBeforeApplyingCellCapacity(t *testing.T) {
 			t.Fatalf("restored %d rows", len(snapshot.Rows))
 		}
 		for _, row := range snapshot.Rows {
-			if row.Key != "ASN:1" && row.Key != "ASN:2" {
+			if row.Key != "one.test" && row.Key != "two.test" {
 				t.Fatalf("evicted row resurrected: %s", row.Key)
 			}
-			if len(row.Domains) != smart.MaxDomainsPerNormalASRow {
+			if len(row.Domains) != 55 {
 				t.Fatalf("domain capacity changed: %d", len(row.Domains))
 			}
 			for _, domain := range row.Domains {
-				if domain.Name < "d005.example.com" || domain.Name == "evicted.example.com" {
+				if strings.HasPrefix(domain.Name, "evicted.") {
 					t.Fatalf("evicted domain resurrected: %s", domain.Name)
 				}
-				if len(domain.Proxies) != smart.MaxProxyCellsPerDomain || domain.Proxies["p00"].Attributes.TTFB != 123 {
+				if len(domain.Proxies) != smart.MaxProxyCellsPerDomain || domain.Proxies["p00"].Attributes.TTFB != 123 || domain.Proxies["evicted"].Name != "" {
 					t.Fatalf("cell recovery truncated or lost best: %+v", domain)
 				}
 			}
@@ -174,9 +178,6 @@ func TestSmartResponseRefusalChangesEligibilityNotQuality(t *testing.T) {
 	if len(nodes) != 2 {
 		t.Fatal("refusal leaked across same ASN")
 	}
-	if m.WildcardTarget != "" {
-		t.Fatal("probe mutated original routing metadata")
-	}
 	s.selected = bad.Name()
 	if s.Unwrap(m, false).Name() != bad.Name() {
 		t.Fatal("manual selection was overridden")
@@ -192,8 +193,7 @@ func TestSmartResponseRefusalChangesEligibilityNotQuality(t *testing.T) {
 	s.selected = ""
 	// A confirmed reachable answer clears the separate avoidance state.
 	clone := m.Clone()
-	clone.WildcardTarget = domain
-	clone.SmartTarget = domain
+
 	s.applyNodeAnswer(clone, bad, smart.ClassifyResponse(200, nil, nil, time.Now()))
 	if len(s.responseCandidates(m, []C.Proxy{bad, good})) != 2 {
 		t.Fatal("successful recheck failed to restore eligibility")
@@ -251,7 +251,7 @@ func TestSmartResponseUDPAdmissionAndShutdown(t *testing.T) {
 	s := newResponseSmart(t, bad, good)
 	m := &C.Metadata{Host: "udp.example.com", DstPort: 443}
 	clone := m.Clone()
-	clone.WildcardTarget = routeDomain(m)
+
 	s.applyNodeAnswer(clone, bad, smart.ClassifyResponse(429, nil, nil, time.Now()))
 	_, _ = s.udpRoute(context.Background(), m)
 	if bad.calls != 0 || good.calls != 1 {
@@ -310,7 +310,7 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 	spare := newResponseProxy("spare", 200)
 	s := newResponseSmart(t, proxy, spare)
 	host := strings.TrimPrefix(server.URL, "https://")
-	m := &C.Metadata{Host: host, WildcardTarget: host, SmartTarget: host}
+	m := &C.Metadata{Host: host}
 	for _, tc := range []struct {
 		status int
 		action smart.VerdictAction
@@ -356,5 +356,31 @@ func TestSmartResponseRestoresUsableCandidateForBothProtocols(t *testing.T) {
 		if len(got) != 2 || got[1] != live {
 			t.Fatalf("%v did not restore the only healthy candidate", network)
 		}
+	}
+}
+
+func TestSmartDomainSubtreeAvoidanceAdmission(t *testing.T) {
+	bad, good := newResponseProxy("A", 403), newResponseProxy("B", 200)
+	s := newResponseSmart(t, bad, good)
+	now := time.Now()
+	failure := smart.ClassifyResponse(403, nil, []byte("not available in your region"), now)
+	success := smart.ClassifyResponse(200, nil, nil, now)
+	for _, host := range []string{"img.example.com", "api.example.com"} {
+		meta := &C.Metadata{Host: host}
+		s.applyNodeAnswer(meta, bad, failure)
+		s.applyNodeAnswer(meta, good, success)
+	}
+	meta := &C.Metadata{Host: "www.example.com"}
+	proxies := []C.Proxy{bad, good}
+	if candidates := s.responseCandidates(meta, proxies); len(candidates) != 1 || candidates[0] != good {
+		t.Fatalf("root-wide avoidance not applied: %v", candidates)
+	}
+	s.applyNodeAnswer(meta, bad, success)
+	if candidates := s.responseCandidates(meta, proxies); len(candidates) != 2 {
+		t.Fatalf("successful host did not recover: %v", candidates)
+	}
+	other := &C.Metadata{Host: "mail.example.com"}
+	if candidates := s.responseCandidates(other, proxies); len(candidates) != 1 || candidates[0] != good {
+		t.Fatalf("exact recovery reopened siblings: %v", candidates)
 	}
 }

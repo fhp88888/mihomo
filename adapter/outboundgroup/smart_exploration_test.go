@@ -18,9 +18,9 @@ func businessExplorationTestSmart() *Smart {
 func TestBusinessExplorationCandidateRequiresCostAndOriginalPrior(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
-	key, domain := "TARGET:www.example.test", "www.example.test"
+	key, domain := "example.test", "www.example.test"
 	s.routeTable.UpdateTTFB(key, domain, "a", 200)
-	s.routeTable.UpdateTTFB("TARGET:cdn.example.test", "cdn.example.test", "b", 1000)
+	s.routeTable.UpdateTTFB(key, "cdn.example.test", "b", 1000)
 	st := &businessExplorationState{calls: 2, tried: map[string]bool{}, inflight: map[string]int{}}
 	ps := []C.Proxy{&stubProxy{name: "a", delay: 20}, &stubProxy{name: "b", delay: 25}, &stubProxy{name: "c", delay: 35}, &stubProxy{name: "slow", delay: 200}}
 	if s.explorationWorthRisk(key, domain, "a", "b") {
@@ -247,13 +247,13 @@ func TestBusinessExplorationLifecycleWrapperPreservesProtocolHeadroom(t *testing
 }
 
 func TestSmartExploration_AggregatePriorKeepsPlausibleAndUnknownChallengers(t *testing.T) {
-	const key, domain = "TARGET:preview.img2.hk-example.test", "preview.img2.hk-example.test"
+	const key, domain = "hk-example.test", "preview.img2.hk-example.test"
 	s, rt, pc := newBestRaceSmart()
 	defer pc.Close()
 
 	rt.UpdateTTFB(key, domain, "hk-best", 800)
-	rt.UpdateTTFB("TARGET:www.hk-example.test", "www.hk-example.test", "hk-plausible", 760)
-	rt.UpdateTTFB("TARGET:img1.hk-example.test", "img1.hk-example.test", "hk-plausible", 880)
+	rt.UpdateTTFB(key, "www.hk-example.test", "hk-plausible", 760)
+	rt.UpdateTTFB(key, "img1.hk-example.test", "hk-plausible", 880)
 
 	if !s.explorationWorthRisk(key, domain, "hk-best", "hk-plausible") {
 		t.Fatal("plausibly better challenger rejected")
@@ -264,16 +264,16 @@ func TestSmartExploration_AggregatePriorKeepsPlausibleAndUnknownChallengers(t *t
 }
 
 func TestSmartExploration_AggregatePriorRejectsHighDamageChallenger(t *testing.T) {
-	const key, domain = "TARGET:preview.img2.hk-example.test", "preview.img2.hk-example.test"
+	const key, domain = "hk-example.test", "preview.img2.hk-example.test"
 	s, rt, pc := newBestRaceSmart()
 	defer pc.Close()
 
 	rt.UpdateTTFB(key, domain, "hk-best", 800)
 	// The challenger is untested for this target, but consistently slow on
 	// other targets. Its optimistic estimate remains well behind the best.
-	rt.UpdateTTFB("TARGET:www.hk-example.test", "www.hk-example.test", "eu-risky", 1700)
-	rt.UpdateTTFB("TARGET:img1.hk-example.test", "img1.hk-example.test", "eu-risky", 1800)
-	rt.UpdateTTFB("TARGET:img2.hk-example.test", "img2.hk-example.test", "eu-risky", 1900)
+	rt.UpdateTTFB(key, "www.hk-example.test", "eu-risky", 1700)
+	rt.UpdateTTFB(key, "img1.hk-example.test", "eu-risky", 1800)
+	rt.UpdateTTFB(key, "img2.hk-example.test", "eu-risky", 1900)
 
 	if s.explorationWorthRisk(key, domain, "hk-best", "eu-risky") {
 		t.Fatal("high-damage challenger accepted despite strong aggregate prior")
@@ -292,22 +292,22 @@ func TestSmartExploration_SharedFailuresDiscountGain(t *testing.T) {
 		{"minimum-gain", 600, 2000, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const key, domain = "current", "img.example.com"
+			const key, domain = "example.com", "img.example.com"
 			s, rt, pc := newBestRaceSmart()
 			defer pc.Close()
 			rt.UpdateTTFB(key, domain, "best", 800)
-			rt.UpdateTTFB("ASN:1", "a.example.com", "challenger", tc.low)
-			rt.UpdateTTFB("ASN:2", "b.example.com", "challenger", tc.high)
+			rt.UpdateTTFB(key, "a.example.com", "challenger", tc.low)
+			rt.UpdateTTFB(key, "b.example.com", "challenger", tc.high)
 			if tc.name == "minimum-gain" {
 				for i := 0; i < 8; i++ {
-					rt.IncrementUseCount("ASN:1", "a.example.com", "challenger")
+					rt.IncrementUseCount(key, "a.example.com", "challenger")
 				}
 			}
 			if !s.explorationWorthRisk(key, domain, "best", "challenger") {
 				t.Fatal("plausible challenger rejected before shared failures")
 			}
-			rt.MarkFailed("ASN:1", "challenger", "a.example.com", tc.failures)
-			rt.MarkFailed("ASN:2", "challenger", "b.example.com", tc.failures)
+			rt.MarkFailed(key, "challenger", "a.example.com", tc.failures)
+			rt.MarkFailed(key, "challenger", "b.example.com", tc.failures)
 			if s.explorationWorthRisk(key, domain, "best", "challenger") {
 				t.Fatal("shared failures did not discount exploration gain")
 			}
@@ -316,7 +316,7 @@ func TestSmartExploration_SharedFailuresDiscountGain(t *testing.T) {
 }
 
 func TestSmartExploration_SharedFailuresPreserveExistingAllowPaths(t *testing.T) {
-	const key, domain = "current", "img.example.com"
+	const key, domain = "example.com", "img.example.com"
 	s, rt, pc := newBestRaceSmart()
 	defer pc.Close()
 	rt.UpdateTTFB(key, domain, "best", 800)

@@ -49,7 +49,7 @@ func (m *smartPriorModel) record(domain, proxy string, predicted, actual float64
 }
 
 // Groups errors by site and proxy, never borrowing another site's errors. Each hostname has
-// one vote across ASN rows; destination outcomes cannot validate its own trial.
+// one vote; destination outcomes cannot validate its own trial.
 // The percentile is an empirical guard, not a calibrated coverage interval.
 func (m *smartPriorModel) errorBudget(domain, proxy string, now time.Time) (float64, int, bool) {
 	m.mu.Lock()

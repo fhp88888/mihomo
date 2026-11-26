@@ -7,19 +7,14 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"net/netip"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
-	"github.com/metacubex/mihomo/component/geodata"
-	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
-	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smart/tcpstats"
 	C "github.com/metacubex/mihomo/constant"
@@ -38,7 +33,6 @@ type SmartOption struct {
 	UseLightGBM    bool    `group:"uselightgbm,omitempty"`
 	CollectData    bool    `group:"collectdata,omitempty"`
 	SampleRate     float64 `group:"sample-rate,omitempty"`
-	PreferASN      bool    `group:"prefer-asn,omitempty"`
 }
 
 type Smart struct {
@@ -65,9 +59,9 @@ type Smart struct {
 	sampleRate  float64
 	useLightGBM bool // retained for config parsing, no-op in new impl
 	collectData bool // retained for config parsing, no-op in new impl
-	preferASN   bool
 
 	exitWatch         *smart.ExitWatcher
+	domainAvoid       smart.DomainAvoidance
 	store             *smart.Store
 	probeThrottle     smart.ProbeThrottle
 	responseMu        sync.Mutex
@@ -115,14 +109,14 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		testUrl:         option.URL,
-		expectedStatus:  option.ExpectedStatus,
-		configName:      configName,
-		disableUDP:      option.DisableUDP,
-		sampleRate:      1,
-		useLightGBM:     smartOption.UseLightGBM,
-		collectData:     smartOption.CollectData,
-		preferASN:       smartOption.PreferASN,
+		testUrl:        option.URL,
+		expectedStatus: option.ExpectedStatus,
+		configName:     configName,
+		disableUDP:     option.DisableUDP,
+		sampleRate:     1,
+		useLightGBM:    smartOption.UseLightGBM,
+		collectData:    smartOption.CollectData,
+
 		routeTable:      routeTable,
 		raceCoordinator: newSmartRaceCoordinator(),
 	}
@@ -149,124 +143,44 @@ func (s *Smart) restoreRouteTable(rt *smart.RouteTable, configName string) {
 		return
 	}
 
-	// Restore row metadata first. Besides routing state, its domain map is the
-	// authoritative live set after LRU eviction; route-cell records are
-	// append/update based and may still contain domains evicted in a prior run.
-	rawRows, rowErr := store.LoadRouteRows(configName, s.Name())
-	rowMeta := make(map[string]smart.PersistedRow, len(rawRows))
-	var liveRows map[string]struct{}
-	var rowOrder []string
-	if rowErr == nil {
-		if data, ok := rawRows[smart.RouteTableMetaKey]; ok {
-			var tableMeta smart.PersistedTable
-			if json.Unmarshal(data, &tableMeta) == nil {
-				rowOrder = tableMeta.Rows
-				liveRows = make(map[string]struct{}, len(tableMeta.Rows))
-				for _, key := range tableMeta.Rows {
-					liveRows[key] = struct{}{}
-				}
-			}
-			delete(rawRows, smart.RouteTableMetaKey)
-		}
-		if liveRows == nil {
-			for key := range rawRows {
-				rowOrder = append(rowOrder, key)
-			}
-			sort.Strings(rowOrder)
-		}
-		for _, key := range rowOrder {
-			data, exists := rawRows[key]
-			if !exists {
-				continue
-			}
-			if liveRows != nil {
-				if _, live := liveRows[key]; !live {
-					continue
-				}
-			}
-			var pr smart.PersistedRow
-			if json.Unmarshal(data, &pr) != nil {
-				continue
-			}
-			rowMeta[key] = pr
-			rt.RestoreRowMeta(key, pr)
-		}
-		if len(rowMeta) > 0 {
-			log.Infoln("[Smart] Restored %d route rows (best proxy) for group [%s]", len(rowMeta), s.Name())
-		}
-		// Metadata restoration applies current row/domain capacities. Only its
-		// survivors may receive cells: stale disk records must not recreate
-		// rows/domains that those bounds just evicted.
-		if liveRows != nil || len(rowMeta) > 0 {
-			liveRows = make(map[string]struct{})
-			for _, row := range rt.Snapshot(s.Name()).Rows {
-				liveRows[row.Key] = struct{}{}
-				pr := rowMeta[row.Key]
-				if len(pr.Domains) > 0 {
-					retained := make(map[string]smart.PersistedDomain, len(row.Domains))
-					for _, domain := range row.Domains {
-						retained[domain.Name] = pr.Domains[domain.Name]
-					}
-					pr.Domains = retained
-					rowMeta[row.Key] = pr
-				}
-			}
-		}
-	} else {
-		log.Debugln("[Smart] No persisted route rows for group [%s]: %v", s.Name(), rowErr)
+	rawRows, err := store.LoadRouteRows(configName, s.Name())
+	if err != nil {
+		return
 	}
-
-	scanned, loaded := 0, 0
-	err := store.WalkRouteCells(configName, s.Name(), func(keyProxy string, data []byte) {
-		scanned++
-		// keyProxy format: {routeKey}/{domain}/{proxyName}
-		lastSlash := strings.LastIndex(keyProxy, "/")
-		if lastSlash < 0 {
+	var catalog smart.PersistedTable
+	if json.Unmarshal(rawRows[smart.RouteTableMetaKey], &catalog) != nil {
+		return
+	}
+	rows := make(map[string]smart.PersistedRow, len(catalog.Rows))
+	for _, key := range catalog.Rows {
+		var row smart.PersistedRow
+		if json.Unmarshal(rawRows[key], &row) == nil {
+			rows[key] = row
+			rt.RestoreRowMeta(key, row)
+		}
+	}
+	err = store.WalkRouteCells(configName, s.Name(), func(keyProxy string, data []byte) {
+		parts := strings.SplitN(keyProxy, "/", 3)
+		if len(parts) != 3 || !shouldRestoreRouteCell(rows, parts[0], parts[1], parts[2]) {
 			return
 		}
-		proxy := keyProxy[lastSlash+1:]
-		rest := keyProxy[:lastSlash]
-		secondSlash := strings.LastIndex(rest, "/")
-		if secondSlash < 0 {
-			// Legacy 2-part {routeKey}/{proxyName} format from before
-			// per-domain metrics: no domain to restore into, so drop it —
-			// the proxy simply re-learns from business traffic on next use.
-			return
+		var cell smart.PersistedCell
+		if json.Unmarshal(data, &cell) == nil {
+			rt.RestoreRow(parts[0], parts[1], parts[2], cell)
 		}
-		key := rest[:secondSlash]
-		domain := rest[secondSlash+1:]
-		if !shouldRestoreRouteCell(liveRows, rowMeta, key, domain) {
-			return
-		}
-		var pc smart.PersistedCell
-		if json.Unmarshal(data, &pc) != nil {
-			return
-		}
-		rt.RestoreRow(key, domain, proxy, pc)
-		loaded++
 	})
 	if err != nil {
 		log.Debugln("[Smart] Failed to scan persisted route data for group [%s]: %v", s.Name(), err)
-		return
 	}
-	if scanned > 0 {
-		log.Infoln("[Smart] Scanned %d persisted route cells, restored %d for group [%s]", scanned, loaded, s.Name())
-	}
-
 }
 
-func shouldRestoreRouteCell(liveRows map[string]struct{}, rowMeta map[string]smart.PersistedRow, key, domain string) bool {
-	if liveRows != nil {
-		if _, live := liveRows[key]; !live {
-			return false
+func shouldRestoreRouteCell(rows map[string]smart.PersistedRow, key, domain, proxy string) bool {
+	for _, name := range rows[key].Domains[domain].Proxies {
+		if name == proxy {
+			return true
 		}
 	}
-	pr, ok := rowMeta[key]
-	if !ok || len(pr.Domains) == 0 {
-		return true
-	}
-	_, live := pr.Domains[domain]
-	return live
+	return false
 }
 
 func (s *Smart) GetConfigFilename() string {
@@ -277,16 +191,7 @@ func (s *Smart) InitSmart() {
 	s.store = cachefile.GetSmartStore()
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 
-	wantExitASN := s.preferASN
-	// try load ASN database for any smart group that needs it
-	if s.preferASN {
-		if err := geodata.InitASN(); err != nil {
-			log.Warnln("[Smart] Failed to load ASN database: %v", err)
-			wantExitASN = false
-		}
-	}
-
-	s.exitWatch = smart.NewExitWatcher(smart.ExitWatcherOptions{Name: s.Name(), Config: s.configName, Store: s.store, WantASN: func() bool { return wantExitASN }, ValidNode: func(node string) bool {
+	s.exitWatch = smart.NewExitWatcher(smart.ExitWatcherOptions{Name: s.Name(), Config: s.configName, Store: s.store, ValidNode: func(node string) bool {
 		for _, p := range s.GetProxies(false) {
 			if p.Name() == node {
 				return true
@@ -315,18 +220,15 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (conn C.C
 		}
 	}()
 	if metadata.SmartTarget == "" {
-		metadata.SmartTarget = smart.GetEffectiveTarget(metadata.Host, metadata.DstIP.String())
+		metadata.SmartTarget = routeDomain(metadata)
 	}
-	// Resolve ASN so routeKey can use ASN:<n> prefix
-	s.getASNCode(metadata)
 	return s.tcpRoute(ctx, metadata)
 }
 
 func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	if metadata.SmartTarget == "" {
-		metadata.SmartTarget = smart.GetEffectiveTarget(metadata.Host, metadata.DstIP.String())
+		metadata.SmartTarget = routeDomain(metadata)
 	}
-	s.getASNCode(metadata)
 	return s.udpRoute(ctx, metadata)
 }
 
@@ -354,15 +256,8 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	}
 
 	if metadata.SmartTarget == "" {
-		metadata.SmartTarget = smart.GetEffectiveTarget(metadata.Host, metadata.DstIP.String())
+		metadata.SmartTarget = routeDomain(metadata)
 	}
-	// NOTE: do NOT call getASNCode here.  Unwrap runs inside tunnel.match
-	// under configMux.RLock; getASNCode may perform a blocking DNS resolution
-	// (up to DefaultDNSTimeout) when preferASN is on and the host is unresolved,
-	// which would stall config reloads.  ASN is resolved in DialContext /
-	// ListenPacketContext (outside the lock) instead, so here the fast path
-	// simply keys by TARGET until ASN is known.
-
 	key := routeKey(metadata)
 	domain := routeDomain(metadata)
 	if bestName, ok := s.routeTable.GetBestProxyIfFresh(key, domain, smartBestProxyFreshness); ok {
@@ -470,7 +365,6 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 		"useLightGBM":     s.useLightGBM,
 		"collectData":     s.collectData,
 		"sampleRate":      s.sampleRate,
-		"preferASN":       s.preferASN,
 	})
 
 }
@@ -771,62 +665,6 @@ func (s *Smart) StatusTest(proxy C.Proxy, host string) (uint16, bool, error) {
 func randInt63() int64 {
 	// Simple fast random for URL cache-busting
 	return time.Now().UnixNano()
-}
-
-// ── ASN resolution ──────────────────────────────────────────
-
-func (s *Smart) getASNCode(metadata *C.Metadata) string {
-	// "0" is the failure sentinel written below; "unknown" is the legacy
-	// sentinel still written by the IP-ASN rule path (rules/common/ipasn.go).
-	// Treat both as "no usable ASN" so routeKey falls back to ASN+domain.
-	if metadata.DstIPASN == "0" || metadata.DstIPASN == "unknown" {
-		return ""
-	}
-
-	if metadata.DstIPASN == "" {
-		if !s.preferASN {
-			return ""
-		}
-		var ip netip.Addr
-		if metadata.Host != "" && !metadata.Resolved() {
-			ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
-			defer cancel()
-			var err error
-			ip, err = resolver.ResolveIP(ctx, metadata.Host)
-			if err != nil {
-				log.Debugln("[Smart] DNS resolve %s error: %s", metadata.Host, err.Error())
-				metadata.DstIPASN = "0"
-				return ""
-			}
-			// log.Debugln("[Smart] DNS %s --> %s", metadata.Host, ip.String())
-			if !ip.IsValid() {
-				metadata.DstIPASN = "0"
-				return ""
-			}
-		} else {
-			ip = metadata.DstIP
-		}
-
-		if !geodata.ASNEnable() {
-			if err := geodata.InitASN(); err != nil {
-				log.Warnln("[Smart] ASN not initialized: %v", err)
-				metadata.DstIPASN = "0"
-				return ""
-			}
-		}
-		asn, aso := mmdb.ASNInstance().LookupASN(ip.AsSlice())
-		if asn == "" {
-			metadata.DstIPASN = "0"
-		} else {
-			metadata.DstIPASN = asn + " " + aso
-		}
-		return asn
-	}
-
-	if idx := strings.IndexByte(metadata.DstIPASN, ' '); idx >= 0 {
-		return metadata.DstIPASN[:idx]
-	}
-	return metadata.DstIPASN
 }
 
 // sampleConnection selects passive telemetry once per connection. Zero retains

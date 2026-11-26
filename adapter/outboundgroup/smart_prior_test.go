@@ -19,13 +19,13 @@ func TestReliablePriorRetainsURLFallbackUntilValidated(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
 	now := time.Now()
-	s.routeTable.UpdateTTFB("k", "www.example.com", "best", 400)
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "promising", 180)
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "best", 400)
+	s.routeTable.UpdateTTFB("example.com", "www.example.com", "best", 400)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "promising", 180)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "best", 400)
 	st := &businessExplorationState{calls: 2}
 	ps := []C.Proxy{&stubProxy{name: "cheap", delay: 20}, &stubProxy{name: "promising", delay: 35}}
 	choose := func(enabled bool, timestamp time.Time) string {
-		return s.orderByReliablePrior(st, "k", "www.example.com", "best", ps, enabled, timestamp).Name()
+		return s.orderByReliablePrior(st, "example.com", "www.example.com", "best", ps, enabled, timestamp).Name()
 	}
 	if choose(true, now) != "cheap" {
 		t.Fatal("unvalidated prior displaced URL fallback")
@@ -100,17 +100,17 @@ func (c *priorReadConn) Read(b []byte) (int, error) { b[0] = 1; return 1, nil }
 func TestPriorValidationUsesPredictionCapturedBeforeFirstRead(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "p", 100)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "p", 100)
 	metadata := &C.Metadata{Host: "www.example.com", NetWork: C.TCP}
 	key := routeKey(metadata)
 	s.routeTable.UpdateTTFB(key, metadata.Host, "anchor", 400)
 	s.routeTable.SetBestProxyAndTCPProbed(key, metadata.Host, "anchor")
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "anchor", 400)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "anchor", 400)
 	c := s.wrapTCPConn(&priorReadConn{}, &stubProxy{name: "p"}, metadata, 400)
 	defer c.Close()
 	// A peer observation arrives after capture, before this connection reads.
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "p", 900)
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "anchor", 9000)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "p", 900)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "anchor", 9000)
 	if _, err := c.Read(make([]byte, 1)); err != nil {
 		t.Fatal(err)
 	}
@@ -126,12 +126,12 @@ func TestPriorContextRejectsIncompatibleIncumbentHistory(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
 	now := time.Now()
-	s.routeTable.UpdateTTFB("k", "www.example.com", "best", 400)
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "best", 3000)
-	s.routeTable.UpdateTTFB("sibling", "cdn.example.com", "promising", 180)
+	s.routeTable.UpdateTTFB("example.com", "www.example.com", "best", 400)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "best", 3000)
+	s.routeTable.UpdateTTFB("example.com", "cdn.example.com", "promising", 180)
 	seedPriorErrors(&s.priorModel, "promising", 20, now)
 	ps := []C.Proxy{&stubProxy{name: "cheap", delay: 20}, &stubProxy{name: "promising", delay: 35}}
-	if p := s.orderByReliablePrior(&businessExplorationState{calls: 2}, "k", "www.example.com", "best", ps, true, now); p.Name() != "cheap" {
+	if p := s.orderByReliablePrior(&businessExplorationState{calls: 2}, "example.com", "www.example.com", "best", ps, true, now); p.Name() != "cheap" {
 		t.Fatal("incompatible history displaced the default candidate")
 	}
 }
