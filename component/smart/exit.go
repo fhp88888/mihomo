@@ -479,38 +479,36 @@ func (t *SuspectTracker) Active() bool {
 	return t.active.Load()
 }
 
-func (t *SuspectTracker) Defer(target, key, owner string, now time.Time, lease time.Duration) bool {
-	if !t.active.Load() || target == "" || key == "" || owner == "" {
-		return false
+// trialLocked computes a regional reservation without changing evidence.
+// The zero reservation means that no regional lease is required.
+func (t *SuspectTracker) trialLocked(target, key, owner string, now time.Time, lease time.Duration, fallback bool) (suspectHalfOpen, bool) {
+	if target == "" || key == "" || owner == "" {
+		return suspectHalfOpen{}, true
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	nowNano := now.UnixNano()
-	t.pruneIfDueLocked(now)
+	stamp := now.UnixNano()
 	until, suspected := t.suspected[target][key]
-	if suspected && until > nowNano {
-		return true
+	state := t.halfOpen[target][key]
+	if until > stamp && !fallback {
+		return suspectHalfOpen{}, false
 	}
-	state, leased := t.halfOpen[target][key]
-	if !suspected && !leased {
-		return false
+	if state.until > stamp {
+		return suspectHalfOpen{}, state.owner == owner
 	}
-	if suspected {
-		delete(t.suspected[target], key)
-		if len(t.suspected[target]) == 0 {
-			delete(t.suspected, target)
-		}
+	expires := state.expires
+	if until > stamp {
+		expires = until
+	} else if suspected {
+		expires = until + exitRegionTTL.Nanoseconds()
 	}
-	if leased && state.expires <= nowNano {
-		delete(t.halfOpen[target], key)
-		if !suspected {
-			return false
-		}
-		state = suspectHalfOpen{}
-		leased = false
+	if expires <= stamp {
+		return suspectHalfOpen{}, true
 	}
-	if leased && state.owner != "" && state.until > nowNano {
-		return state.owner != owner
+	return suspectHalfOpen{owner: owner, until: now.Add(lease).UnixNano(), expires: expires}, true
+}
+
+func (t *SuspectTracker) claimTrialLocked(target, key string, state suspectHalfOpen) {
+	if state.owner == "" {
+		return
 	}
 	if t.halfOpen == nil {
 		t.halfOpen = make(map[string]map[string]suspectHalfOpen)
@@ -519,46 +517,9 @@ func (t *SuspectTracker) Defer(target, key, owner string, now time.Time, lease t
 	if keys == nil {
 		keys = make(map[string]suspectHalfOpen)
 		t.halfOpen[target] = keys
-	}
-	state.owner = owner
-	state.until = now.Add(lease).UnixNano()
-	if state.expires == 0 {
-		state.expires = now.Add(exitRegionTTL).UnixNano()
 	}
 	keys[key] = state
 	t.active.Store(true)
-	return false
-}
-
-func (t *SuspectTracker) TryHalfOpen(target, key, owner string, now time.Time, lease time.Duration) bool {
-	if target == "" || key == "" || owner == "" {
-		return false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	nowNano := now.UnixNano()
-	until := t.suspected[target][key]
-	state, leased := t.halfOpen[target][key]
-	if leased && state.owner != "" && state.until > nowNano {
-		return state.owner == owner
-	}
-	if until <= nowNano && (!leased || state.expires <= nowNano) {
-		return false
-	}
-	if t.halfOpen == nil {
-		t.halfOpen = make(map[string]map[string]suspectHalfOpen)
-	}
-	keys := t.halfOpen[target]
-	if keys == nil {
-		keys = make(map[string]suspectHalfOpen)
-		t.halfOpen[target] = keys
-	}
-	if until <= nowNano {
-		until = state.expires
-	}
-	keys[key] = suspectHalfOpen{owner: owner, until: now.Add(lease).UnixNano(), expires: until}
-	t.active.Store(true)
-	return true
 }
 
 // Clear drops a suspicion that a later answer has disproved.
@@ -618,7 +579,7 @@ func (t *SuspectTracker) prune(now time.Time) {
 					t.halfOpen[target] = halfOpen
 				}
 				if state, exists := halfOpen[key]; !exists || state.expires <= nowNano {
-					halfOpen[key] = suspectHalfOpen{expires: now.Add(exitRegionTTL).UnixNano()}
+					halfOpen[key] = suspectHalfOpen{expires: until + exitRegionTTL.Nanoseconds()}
 				}
 				delete(keys, key)
 			}
@@ -1126,25 +1087,6 @@ func (w *ExitWatcher) Suspected(target, node string) bool {
 
 func (w *ExitWatcher) Active() bool {
 	return w.regions.Active()
-}
-
-func (w *ExitWatcher) Defer(target, node string, now time.Time, lease time.Duration) bool {
-	if !w.regions.Active() {
-		return false
-	}
-	info := w.exitInfo(target, node)
-	if info.Region == "" {
-		return false
-	}
-	return w.regions.Defer(target, info.Region, node, now, lease)
-}
-
-func (w *ExitWatcher) AllowFallback(target, node string, now time.Time, lease time.Duration) bool {
-	info := w.exitInfo(target, node)
-	if info.Region == "" || !w.regions.Suspected(target, info.Region, now) {
-		return true
-	}
-	return w.regions.TryHalfOpen(target, info.Region, node, now, lease)
 }
 
 // Clear drops the suspicions an answered node has disproved.

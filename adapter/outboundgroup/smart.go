@@ -24,8 +24,7 @@ import (
 )
 
 const (
-	cleanupInterval       = 120 * time.Minute
-	smartPersistBatchSize = 256
+	cleanupInterval = 120 * time.Minute
 )
 
 type SmartOption struct {
@@ -138,49 +137,9 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 // table.  Cells and rows that were loaded are marked clean so the periodic
 // flush won't re-persist them until they actually change.
 func (s *Smart) restoreRouteTable(rt *smart.RouteTable, configName string) {
-	store := cachefile.GetSmartStore()
-	if store == nil {
-		return
+	if err := cachefile.GetSmartStore().RestoreRouteTree(configName, s.Name(), rt); err != nil {
+		log.Debugln("[Smart] Restore route tree for group [%s]: %v", s.Name(), err)
 	}
-
-	rawRows, err := store.LoadRouteRows(configName, s.Name())
-	if err != nil {
-		return
-	}
-	var catalog smart.PersistedTable
-	if json.Unmarshal(rawRows[smart.RouteTableMetaKey], &catalog) != nil {
-		return
-	}
-	rows := make(map[string]smart.PersistedRow, len(catalog.Rows))
-	for _, key := range catalog.Rows {
-		var row smart.PersistedRow
-		if json.Unmarshal(rawRows[key], &row) == nil {
-			rows[key] = row
-			rt.RestoreRowMeta(key, row)
-		}
-	}
-	err = store.WalkRouteCells(configName, s.Name(), func(keyProxy string, data []byte) {
-		parts := strings.SplitN(keyProxy, "/", 3)
-		if len(parts) != 3 || !shouldRestoreRouteCell(rows, parts[0], parts[1], parts[2]) {
-			return
-		}
-		var cell smart.PersistedCell
-		if json.Unmarshal(data, &cell) == nil {
-			rt.RestoreRow(parts[0], parts[1], parts[2], cell)
-		}
-	})
-	if err != nil {
-		log.Debugln("[Smart] Failed to scan persisted route data for group [%s]: %v", s.Name(), err)
-	}
-}
-
-func shouldRestoreRouteCell(rows map[string]smart.PersistedRow, key, domain, proxy string) bool {
-	for _, name := range rows[key].Domains[domain].Proxies {
-		if name == proxy {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Smart) GetConfigFilename() string {
@@ -250,7 +209,7 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 		}
 	}
 
-	proxies = s.responseCandidates(metadata, proxies)
+	proxies = s.responseCandidates(metadata, proxies, false)
 	if len(proxies) == 0 {
 		return s.EmptyFallback()
 	}
@@ -449,9 +408,7 @@ func (s *Smart) Close() error {
 	s.failureTracker.loss = nil
 	s.failureTracker.mu.Unlock()
 
-	// Final persistence: snapshot remaining dirty cells and force-write
-	// the global queue so that small route tables (< batch threshold)
-	// are not lost on shutdown or config reload.
+	// Persist the remaining routes together, then flush pending probe records.
 	s.persistRouteTable()
 	var flushErr error
 	if store := cachefile.GetSmartStore(); store != nil {
@@ -539,110 +496,12 @@ func (s *Smart) cleanupOrphanedNodeCache() {
 	}
 }
 
-// persistRouteTable atomically snapshots dirty cells and dirty row routing
-// state, then enqueues them to the global bbolt batch queue.  Each snapshot
-// (cells and rows) is a single lock window and clears its own dirty flags, so
-// no dirty flag is lost to concurrent mutations.
 func (s *Smart) persistRouteTable() {
-	dirty := s.routeTable.SnapshotAndClearDirty()
-	dirtyRows := s.routeTable.SnapshotAndClearDirtyRows()
-	tableMeta, tableDirty := s.routeTable.SnapshotAndClearTableMeta()
-	if len(dirty) == 0 && len(dirtyRows) == 0 && !tableDirty {
-		return
+	change := s.routeTable.TakePersistence()
+	if err := cachefile.GetSmartStore().SaveRouteTree(s.configName, s.Name(), change); err != nil {
+		s.routeTable.RetryPersistence(change)
+		log.Warnln("[Smart] Persist route tree for group [%s]: %v", s.Name(), err)
 	}
-
-	store := cachefile.GetSmartStore()
-
-	// Check whether the underlying DB is available.  If not, re-mark the
-	// cells and rows dirty so the next cycle retries — otherwise we'd silently
-	// discard data when the bbolt file can't be opened.
-	if !store.IsDBAvailable() {
-		for cellKey := range dirty {
-			if parts := strings.SplitN(cellKey, "\x00", 3); len(parts) == 3 {
-				s.routeTable.MarkDirty(parts[0], parts[1], parts[2])
-			}
-		}
-		for routeKey := range dirtyRows {
-			s.routeTable.MarkRowDirty(routeKey)
-		}
-		// Rebuilding a row after an unavailable persistence attempt marks the
-		// table catalog dirty again on the next mutation. Preserve it explicitly
-		// here so a pure eviction is also retried.
-		if tableDirty {
-			s.routeTable.MarkTableDirty()
-		}
-		log.Infoln("[Smart] DB unavailable, re-marked %d dirty route cells and %d rows for group [%s]", len(dirty), len(dirtyRows), s.Name())
-		return
-	}
-
-	// Bound serialization and queue-merge memory. A large dirty route table
-	// previously materialized every JSON payload plus multiple full operation
-	// copies at once; fixed-size batches keep persistence peak memory stable.
-	ops := make([]smart.StoreOperation, 0, smartPersistBatchSize)
-	flushBatch := func() {
-		if len(ops) == 0 {
-			return
-		}
-		store.AppendToGlobalQueue(ops...)
-		ops = make([]smart.StoreOperation, 0, smartPersistBatchSize)
-	}
-	appendOp := func(op smart.StoreOperation) {
-		ops = append(ops, op)
-		if len(ops) >= smartPersistBatchSize {
-			flushBatch()
-		}
-	}
-
-	for cellKey, pc := range dirty {
-		// cellKey format: {routeKey}\x00{domain}\x00{proxyName}
-		parts := strings.SplitN(cellKey, "\x00", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		key, domain, proxy := parts[0], parts[1], parts[2]
-
-		data, err := json.Marshal(pc)
-		if err != nil {
-			continue
-		}
-
-		appendOp(smart.StoreOperation{
-			Type:   smart.OpSaveRoute,
-			Group:  s.Name(),
-			Config: s.configName,
-			Target: key + "/" + domain + "/" + proxy,
-			Data:   data,
-		})
-	}
-
-	for routeKey, pr := range dirtyRows {
-		data, err := json.Marshal(pr)
-		if err != nil {
-			continue
-		}
-		appendOp(smart.StoreOperation{
-			Type:   smart.OpSaveRouteMeta,
-			Group:  s.Name(),
-			Config: s.configName,
-			Target: routeKey,
-			Data:   data,
-		})
-	}
-
-	if tableDirty {
-		if data, err := json.Marshal(tableMeta); err == nil {
-			appendOp(smart.StoreOperation{
-				Type:   smart.OpSaveRouteMeta,
-				Group:  s.Name(),
-				Config: s.configName,
-				Target: smart.RouteTableMetaKey,
-				Data:   data,
-			})
-		}
-	}
-	flushBatch()
-
-	log.Infoln("[Smart] Enqueued %d dirty route cells and %d rows for group [%s]", len(dirty), len(dirtyRows), s.Name())
 }
 
 // decayFailedCounts reduces every route cell's FailedCount by 0.1 (floor 0).

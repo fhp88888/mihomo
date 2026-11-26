@@ -114,9 +114,13 @@ func (a *DomainAvoidance) prune(now time.Time) {
 	}
 }
 
-func (a *DomainAvoidance) Active() bool {
+func (a *DomainAvoidance) Active(now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if !now.Before(a.nextPrune) {
+		a.prune(now)
+		a.nextPrune = now.Add(suspectConfirmWindow)
+	}
 	return len(a.blocks) != 0
 }
 
@@ -151,20 +155,37 @@ func (a *DomainAvoidance) blockFor(host, proxy string, now time.Time) domainBloc
 	return match
 }
 
-// AllowTrial leases one target hostname per block, including repeated checks for that hostname.
-func (a *DomainAvoidance) AllowTrial(host, proxy string, now time.Time, lease time.Duration) bool {
+// Admit checks all inferred restrictions and optionally reserves all required
+// leases. Preview callers pass claim=false. Failed checks never reserve a lease.
+func (a *DomainAvoidance) Admit(w *ExitWatcher, host, proxy string, now time.Time, lease time.Duration, fallback, claim bool) bool {
+	region := ""
+	if w != nil && w.Active() {
+		region = w.exitInfo(host, proxy).Region
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	key := a.blockFor(host, proxy, now)
-	if key.host == "" {
-		return true
-	}
 	block := a.blocks[key]
-	if now.Before(block.trialUntil) {
-		return block.trialHost == host
+	if key.host != "" && (!fallback || (now.Before(block.trialUntil) && block.trialHost != host)) {
+		return false
 	}
-	block.trialHost = host
-	block.trialUntil = now.Add(lease)
-	a.blocks[key] = block
+	if region != "" {
+		t := &w.regions
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.pruneIfDueLocked(now)
+		state, allowed := t.trialLocked(host, region, proxy, now, lease, fallback)
+		if !allowed {
+			return false
+		}
+		if claim {
+			t.claimTrialLocked(host, region, state)
+		}
+	}
+	if claim && key.host != "" && !now.Before(block.trialUntil) {
+		block.trialHost = host
+		block.trialUntil = now.Add(lease)
+		a.blocks[key] = block
+	}
 	return true
 }
