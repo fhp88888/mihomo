@@ -25,7 +25,7 @@ func TestConnectionScorePromotion(t *testing.T) {
 			rt.UpdateSpeed("k", "d", "a", 1024*1024)
 			rt.UpdateSpeed("k", "d", "b", 100*1024*1024)
 			rt.SetBestProxy("k", "d", "a")
-			generation := rt.rows["k"].domainTable["d"].bestGeneration
+			generation := rt.rows["k"].domain("d").bestGeneration
 			_, _, got := rt.PromoteConnectionScore("k", "d", "a", "b", generation, ConnectionScoreSample{TTFB: tc.raw, Speed: tc.speed, HasSpeed: tc.hasSpeed})
 			if got != tc.want {
 				t.Fatalf("promoted=%v want=%v", got, tc.want)
@@ -39,7 +39,7 @@ func TestConnectionScoreRejectsStaleGeneration(t *testing.T) {
 	rt.UpdateTTFB("k", "d", "a", 200)
 	rt.UpdateTTFB("k", "d", "b", 100)
 	rt.SetBestProxy("k", "d", "a")
-	generation := rt.rows["k"].domainTable["d"].bestGeneration
+	generation := rt.rows["k"].domain("d").bestGeneration
 	rt.SetBestProxy("k", "d", "b")
 	rt.SetBestProxy("k", "d", "a")
 	_, _, got := rt.PromoteConnectionScore("k", "d", "a", "b", generation, ConnectionScoreSample{TTFB: 50})
@@ -55,11 +55,11 @@ func TestExplorationEMAAndHistoricalPromotion(t *testing.T) {
 	rt.UpdateSpeed("k", "d", "b", 900)
 	rt.UpdatePkgLoss("k", "d", "b", .3)
 	rt.SetBestProxy("k", "d", "a")
-	generation := rt.rows["k"].domainTable["d"].bestGeneration
+	generation := rt.rows["k"].domain("d").bestGeneration
 	rt.UpdateExplorationTTFB("k", "d", "b", 100)
 	rt.UpdateExplorationSpeed("k", "d", "b", 300)
 	rt.UpdateExplorationPkgLoss("k", "d", "b", 0)
-	b := rt.rows["k"].domainTable["d"].proxies["b"]
+	b := rt.rows["k"].domain("d").proxies["b"]
 	if b.TTFB != 300 || b.Speed != 700 || b.PkgLoss < .199999 || b.PkgLoss > .200001 {
 		t.Fatalf("unexpected challenger EMA: %+v", b)
 	}

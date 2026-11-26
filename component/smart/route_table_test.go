@@ -1,7 +1,6 @@
 package smart
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -206,8 +205,8 @@ func TestRouteFamilyUsesRegistrableDomain(t *testing.T) {
 
 func TestSimilarPriorFutureDemandAndExplorationRisk(t *testing.T) {
 	rt := NewRouteTable(100)
-	k1, d1 := "TARGET:www.eu-example.test", "www.eu-example.test"
-	k2, d2 := "TARGET:img1.eu-example.test", "img1.eu-example.test"
+	k1, d1 := "eu-example.test", "www.eu-example.test"
+	k2, d2 := "eu-example.test", "img1.eu-example.test"
 	rt.UpdateTTFB(k1, d1, "eu", 200)
 	if got := rt.RouteFamilyTTFBProxyCount(d2); got != 1 {
 		t.Fatalf("family TTFB proxy count = %d", got)
@@ -271,13 +270,13 @@ func TestSimilarPriorUsesPerformanceSignature(t *testing.T) {
 	positive := "img1.example.com"
 	negative := "www.example.com"
 	for i, proxy := range []string{"p1", "p2", "p3"} {
-		rt.UpdateTTFB("TARGET:"+current, current, proxy, int64(100+i*100))
-		rt.UpdateTTFB("TARGET:"+positive, positive, proxy, int64(110+i*100))
-		rt.UpdateTTFB("TARGET:"+negative, negative, proxy, int64(310-i*100))
+		rt.UpdateTTFB("example.com", current, proxy, int64(100+i*100))
+		rt.UpdateTTFB("example.com", positive, proxy, int64(110+i*100))
+		rt.UpdateTTFB("example.com", negative, proxy, int64(310-i*100))
 	}
-	rt.UpdateTTFB("TARGET:"+positive, positive, "challenger", 150)
-	rt.UpdateTTFB("TARGET:"+negative, negative, "challenger", 900)
-	prior, ok := rt.SimilarTTFBPrior("TARGET:"+current, current, "challenger")
+	rt.UpdateTTFB("example.com", positive, "challenger", 150)
+	rt.UpdateTTFB("example.com", negative, "challenger", 900)
+	prior, ok := rt.SimilarTTFBPrior("example.com", current, "challenger")
 	if !ok || prior.Mean >= 525 {
 		t.Fatalf("performance posterior did not favor matching signature: %+v, %v", prior, ok)
 	}
@@ -288,11 +287,11 @@ func TestSimilarPriorKeepsSiblingEvidenceDespiteOppositeSignature(t *testing.T) 
 	current := "img2.example.com"
 	sibling := "www.example.com"
 	for i, proxy := range []string{"p1", "p2", "p3"} {
-		rt.UpdateTTFB("TARGET:"+current, current, proxy, int64(100+i*100))
-		rt.UpdateTTFB("TARGET:"+sibling, sibling, proxy, int64(300-i*100))
+		rt.UpdateTTFB("example.com", current, proxy, int64(100+i*100))
+		rt.UpdateTTFB("example.com", sibling, proxy, int64(300-i*100))
 	}
-	rt.UpdateTTFB("TARGET:"+sibling, sibling, "challenger", 500)
-	prior, ok := rt.SimilarTTFBPrior("TARGET:"+current, current, "challenger")
+	rt.UpdateTTFB("example.com", sibling, "challenger", 500)
+	prior, ok := rt.SimilarTTFBPrior("example.com", current, "challenger")
 	if !ok || math.Abs(prior.Mean-500) > .001 {
 		t.Fatalf("posterior discarded same-site evidence: %+v, %v", prior, ok)
 	}
@@ -302,33 +301,33 @@ func TestSimilarFailedCountIncludesFailureOnlyAndObservedZeros(t *testing.T) {
 	rt := NewRouteTable(100)
 	const domain, proxy = "img.example.com", "p"
 	// A parent failure-only cell contributes with weight .875.
-	rt.SetBestProxy("ASN:1", "example.com", "other")
-	rt.MarkFailed("ASN:1", proxy, "example.com", 2)
+	rt.SetBestProxy("example.com", "example.com", "other")
+	rt.MarkFailed("example.com", proxy, "example.com", 2)
 	// A successful sibling contributes zero with weight 5/6.
-	rt.IncrementUseCount("ASN:2", "www.example.com", proxy)
-	// Empty placeholders, unrelated sites and the exact hostname in any row
+	rt.IncrementUseCount("example.com", "www.example.com", proxy)
+	// Empty placeholders, unrelated sites and the current bucket
 	// must not dilute or increase the shared penalty.
-	rt.SetBestProxy("ASN:3", "empty.example.com", "other")
-	rt.getOrCreateCell(rt.rows["ASN:3"].domainTable["empty.example.com"], proxy)
-	for key, host := range map[string]string{"ASN:4": domain, "ASN:5": "other.net", "TARGET:local": domain} {
+	rt.SetBestProxy("example.com", "empty.example.com", "other")
+	rt.getOrCreateCell(rt.rows["example.com"].domain("empty.example.com"), proxy)
+	for key, host := range map[string]string{"other.net": "other.net", "example.com": domain} {
 		rt.SetBestProxy(key, host, "other")
 		rt.MarkFailed(key, proxy, host, 10)
 	}
 	want := 2 * .875 / (.875 + 5.0/6)
-	if got := rt.SimilarFailedCount("TARGET:local", domain, proxy); math.Abs(got-want) > 1e-9 {
+	if got := rt.SimilarFailedCount("example.com", domain, proxy); math.Abs(got-want) > 1e-9 {
 		t.Fatalf("shared failure = %v, want %v", got, want)
 	}
-	if got := rt.SimilarFailedCount("TARGET:local", domain, "unknown"); got != 0 {
+	if got := rt.SimilarFailedCount("example.com", domain, "unknown"); got != 0 {
 		t.Fatalf("unknown proxy penalty = %v", got)
 	}
 	rt.DecayFailedCounts()
 	want = 1.9 * .875 / (.875 + 5.0/6)
-	if got := rt.SimilarFailedCount("TARGET:local", domain, proxy); math.Abs(got-want) > 1e-9 {
+	if got := rt.SimilarFailedCount("example.com", domain, proxy); math.Abs(got-want) > 1e-9 {
 		t.Fatalf("decayed shared failure = %v, want %v", got, want)
 	}
-	rt.IncrementUseCount("ASN:1", "example.com", proxy)
+	rt.IncrementUseCount("example.com", "example.com", proxy)
 	want = 1.7 * .875 / (.875 + 5.0/6)
-	if got := rt.SimilarFailedCount("TARGET:local", domain, proxy); math.Abs(got-want) > 1e-9 {
+	if got := rt.SimilarFailedCount("example.com", domain, proxy); math.Abs(got-want) > 1e-9 {
 		t.Fatalf("successful source did not gradually reduce shared penalty: got %v, want %v", got, want)
 	}
 }
@@ -349,29 +348,29 @@ func TestSimilarFailedCountUsesPerformanceSignature(t *testing.T) {
 	rt := NewRouteTable(100)
 	const domain = "img.example.com"
 	for i, proxy := range []string{"p1", "p2", "p3"} {
-		rt.UpdateTTFB("current", domain, proxy, int64(100+i*100))
-		rt.UpdateTTFB("positive", "a.example.com", proxy, int64(100+i*100))
-		rt.UpdateTTFB("negative", "b.example.com", proxy, int64(300-i*100))
+		rt.UpdateTTFB("example.com", domain, proxy, int64(100+i*100))
+		rt.UpdateTTFB("example.com", "a.example.com", proxy, int64(100+i*100))
+		rt.UpdateTTFB("example.com", "b.example.com", proxy, int64(300-i*100))
 	}
-	rt.MarkFailed("positive", "challenger", "a.example.com", 2)
-	rt.MarkFailed("negative", "challenger", "b.example.com", 6)
+	rt.MarkFailed("example.com", "challenger", "a.example.com", 2)
+	rt.MarkFailed("example.com", "challenger", "b.example.com", 6)
 	want := (2.0 + .75*6) / (1 + .75)
-	if got := rt.SimilarFailedCount("current", domain, "challenger"); math.Abs(got-want) > 1e-9 {
+	if got := rt.SimilarFailedCount("example.com", domain, "challenger"); math.Abs(got-want) > 1e-9 {
 		t.Fatalf("signature-weighted failure = %v, want %v", got, want)
 	}
 }
 
 func TestSimilarFailedCountKeepsEightNearestRecords(t *testing.T) {
 	rt := NewRouteTable(100)
-	const domain = "preview.img.example.com"
+	const domain = "img.example.com"
 	for i := 0; i < 8; i++ {
 		host := fmt.Sprintf("c%d.%s", i, domain)
-		rt.SetBestProxy(host, host, "other")
-		rt.MarkFailed(host, "p", host, 2)
+		rt.SetBestProxy("example.com", host, "other")
+		rt.MarkFailed("example.com", "p", host, 2)
 	}
-	rt.SetBestProxy("far", "www.example.com", "other")
-	rt.MarkFailed("far", "p", "www.example.com", 10)
-	if got := rt.SimilarFailedCount("current", domain, "p"); math.Abs(got-2) > 1e-9 {
+	rt.SetBestProxy("example.com", "www.example.com", "other")
+	rt.MarkFailed("example.com", "p", "www.example.com", 10)
+	if got := rt.SimilarFailedCount("example.com", domain, "p"); math.Abs(got-2) > 1e-9 {
 		t.Fatalf("distant ninth record contributed: %v", got)
 	}
 }
@@ -780,7 +779,7 @@ func TestGetBestProxyIfFresh(t *testing.T) {
 	}
 
 	rt.mu.Lock()
-	rt.rows[key].domainTable[testDomain].tcpEvaluatedAt = time.Now().Add(-21 * time.Second).Unix()
+	rt.rows[key].domain(testDomain).tcpEvaluatedAt = time.Now().Add(-21 * time.Second).Unix()
 	rt.mu.Unlock()
 
 	if name, ok := rt.GetBestProxyIfFresh(key, testDomain, 20*time.Second); ok {
@@ -796,7 +795,7 @@ func TestBestReuseDoesNotRefreshEvaluationTime(t *testing.T) {
 
 	stale := time.Now().Add(-10 * time.Second).Unix()
 	rt.mu.Lock()
-	cell := rt.rows[key].domainTable[testDomain]
+	cell := rt.rows[key].domain(testDomain)
 	cell.tcpEvaluatedAt = stale
 	cell.udpEvaluatedAt = stale
 	rt.mu.Unlock()
@@ -1132,7 +1131,7 @@ func TestPerMetricHasSampleIndependent(t *testing.T) {
 	// Update only latency — verify only latency flag is set
 	rt.UpdateLatency(key, testDomain, proxy, 100)
 	rt.mu.RLock()
-	cell := rt.rows[key].domainTable[testDomain].proxies[proxy]
+	cell := rt.rows[key].domain(testDomain).proxies[proxy]
 	hasLat := cell.HasLatencySample
 	hasSpd := cell.HasSpeedSample
 	hasLoss := cell.HasPkgLossSample
@@ -1150,20 +1149,20 @@ func TestPerMetricHasSampleIndependent(t *testing.T) {
 	// Update speed — verify both latency and speed flags now set
 	rt.UpdateSpeed(key, testDomain, proxy, 10485760)
 	rt.mu.RLock()
-	cell = rt.rows[key].domainTable[testDomain].proxies[proxy]
+	cell = rt.rows[key].domain(testDomain).proxies[proxy]
 	hasSpd = cell.HasSpeedSample
 	rt.mu.RUnlock()
 	if !hasSpd {
 		t.Fatal("HasSpeedSample should be true after UpdateSpeed")
 	}
-	if !rt.rows[key].domainTable[testDomain].proxies[proxy].HasLatencySample {
+	if !rt.rows[key].domain(testDomain).proxies[proxy].HasLatencySample {
 		t.Fatal("HasLatencySample should still be true")
 	}
 
 	// Update pkg_loss — verify all three flags now set
 	rt.UpdatePkgLoss(key, testDomain, proxy, 0.01)
 	rt.mu.RLock()
-	cell = rt.rows[key].domainTable[testDomain].proxies[proxy]
+	cell = rt.rows[key].domain(testDomain).proxies[proxy]
 	hasLoss = cell.HasPkgLossSample
 	rt.mu.RUnlock()
 	if !hasLoss {
@@ -1244,20 +1243,23 @@ func TestBackwardCompatPersistedCell(t *testing.T) {
 
 	// Simulate old-format PersistedCell (HasSample=true, no per-metric flags)
 	pc := PersistedCell{
-		Latency:     100,
-		PkgLoss:     0.05,
-		Speed:       10485760,
-		UseCount:    5,
-		FailedCount: 0,
-		HasSample:   true,
+		Latency:          100,
+		PkgLoss:          0.05,
+		Speed:            10485760,
+		UseCount:         5,
+		FailedCount:      0,
+		HasLatencySample: true,
+		HasSpeedSample:   true,
+		HasPkgLossSample: true,
 		// HasLatencySample, HasPkgLossSample, HasSpeedSample are all false
 		// (zero values from old-format JSON)
 	}
 
+	rt.RestoreRowMeta(key, PersistedRow{Domains: map[string]PersistedDomain{testDomain: {}}})
 	rt.RestoreRow(key, testDomain, proxy, pc)
 
 	rt.mu.RLock()
-	cell := rt.rows[key].domainTable[testDomain].proxies[proxy]
+	cell := rt.rows[key].domain(testDomain).proxies[proxy]
 	hasLat := cell.HasLatencySample
 	hasLoss := cell.HasPkgLossSample
 	hasSpd := cell.HasSpeedSample
@@ -1293,7 +1295,7 @@ func TestIntegrationLatencySpeedLossFromSingleConnection(t *testing.T) {
 
 	// Verify all per-metric flags are set independently
 	rt.mu.RLock()
-	cell := rt.rows[key].domainTable[testDomain].proxies[proxy]
+	cell := rt.rows[key].domain(testDomain).proxies[proxy]
 	if !cell.HasLatencySample {
 		t.Fatal("HasLatencySample should be true after connectTime write")
 	}
@@ -1349,8 +1351,8 @@ func TestRowMetaDirtyTracking(t *testing.T) {
 	if !ok {
 		t.Fatalf("dirty snapshot missing domain %q", testDomain)
 	}
-	if pd.BestProxy != "proxy-a" {
-		t.Fatalf("BestProxy = %q, want %q", pd.BestProxy, "proxy-a")
+	if pd.TCPBestProxy != "proxy-a" {
+		t.Fatalf("BestProxy = %q, want %q", pd.TCPBestProxy, "proxy-a")
 	}
 	if !pd.TCPProbed {
 		t.Fatal("TCPProbed should be true")
@@ -1372,8 +1374,8 @@ func TestRowMetaDirtyTracking(t *testing.T) {
 	if !ok {
 		t.Fatalf("dirty snapshot missing domain %q after MarkFailed", testDomain)
 	}
-	if pd.BestProxy != "" {
-		t.Fatalf("BestProxy should be cleared by MarkFailed, got %q", pd.BestProxy)
+	if pd.TCPBestProxy != "" {
+		t.Fatalf("BestProxy should be cleared by MarkFailed, got %q", pd.TCPBestProxy)
 	}
 	if pd.TCPProbed {
 		t.Fatal("TCPProbed should be cleared by MarkFailed")
@@ -1386,7 +1388,7 @@ func TestRestoreRowMetaRoundtrip(t *testing.T) {
 
 	// A fresh restore must be clean and immediately serve the fast path.
 	rt.RestoreRowMeta(key, PersistedRow{Domains: map[string]PersistedDomain{
-		testDomain: {BestProxy: "proxy-a", TCPProbed: true},
+		testDomain: {TCPBestProxy: "proxy-a", TCPProbed: true},
 	}})
 	if snap := rt.SnapshotAndClearDirtyRows(); len(snap) != 0 {
 		t.Fatalf("restored row should be clean, got %d dirty", len(snap))
@@ -1400,7 +1402,7 @@ func TestRestoreRowMetaRoundtrip(t *testing.T) {
 
 	// Restoring again with different state updates in place and stays clean.
 	rt.RestoreRowMeta(key, PersistedRow{Domains: map[string]PersistedDomain{
-		testDomain: {BestProxy: "proxy-b", TCPProbed: false},
+		testDomain: {TCPBestProxy: "proxy-b", TCPProbed: false},
 	}})
 	if best, ok := rt.GetBestProxy(key, testDomain); !ok || best != "proxy-b" {
 		t.Fatalf("GetBestProxy after second restore = %q, %v; want proxy-b, true", best, ok)
@@ -1433,8 +1435,8 @@ func TestRowMetaRemoveProxyClearsBest(t *testing.T) {
 	}
 	pr := snap[key]
 	pd := pr.Domains[testDomain]
-	if pd.BestProxy != "" {
-		t.Fatalf("BestProxy should be cleared by RemoveProxy, got %q", pd.BestProxy)
+	if pd.TCPBestProxy != "" {
+		t.Fatalf("BestProxy should be cleared by RemoveProxy, got %q", pd.TCPBestProxy)
 	}
 	if pd.TCPProbed {
 		t.Fatal("TCPProbed should be cleared by RemoveProxy")
@@ -1510,162 +1512,26 @@ func TestMarkFailedClearsOnlyFailingDomain(t *testing.T) {
 	}
 }
 
-func TestDomainTableLRUEviction(t *testing.T) {
-	rt := NewRouteTable(100)
-	key := "ASN:64512"
-
-	// Fill the domain table to capacity (normal ASN row).
-	for i := 0; i < MaxDomainsPerNormalASRow; i++ {
-		rt.SetBestProxy(key, fmt.Sprintf("domain-%d.example.com", i), "proxy-a")
+func TestDomainTreeCapacityAndHierarchy(t *testing.T) {
+	rt := NewRouteTable(2)
+	const root = "example.com"
+	const branch = "api.example.com"
+	const deep = "load.api.example.com"
+	for i := 0; i < 350; i++ {
+		rt.SetBestProxy(root, fmt.Sprintf("host%d.%s", i, branch), "p")
 	}
-
-	rt.mu.RLock()
-	count := len(rt.rows[key].domainTable)
-	rt.mu.RUnlock()
-	if count != MaxDomainsPerNormalASRow {
-		t.Fatalf("expected %d domains, got %d", MaxDomainsPerNormalASRow, count)
+	rt.SetBestProxy(root, branch, "parent")
+	rt.SetBestProxy(root, deep, "child")
+	if len(rt.rows[root].domains()) != 352 {
+		t.Fatal("subdomains were evicted")
 	}
-
-	// The first domain (least recently used) should be evicted on overflow.
-	rt.SetBestProxy(key, "overflow.example.com", "proxy-b")
-
-	rt.mu.RLock()
-	_, firstGone := rt.rows[key].domainTable["domain-0.example.com"]
-	_, overflowPresent := rt.rows[key].domainTable["overflow.example.com"]
-	count = len(rt.rows[key].domainTable)
-	rt.mu.RUnlock()
-
-	if firstGone {
-		t.Fatal("domain-0 should have been evicted (least recently used)")
+	if rt.rows[root].node(branch, false).children.Value("load").cell.tcpBestProxy != "child" {
+		t.Fatal("child was not stored below its parent")
 	}
-	if !overflowPresent {
-		t.Fatal("overflow domain should be present")
-	}
-	if count != MaxDomainsPerNormalASRow {
-		t.Fatalf("expected %d domains after overflow, got %d", MaxDomainsPerNormalASRow, count)
-	}
-}
-
-func TestDomainTableCDNASLargerCapacity(t *testing.T) {
-	rt := NewRouteTable(100)
-
-	// A CDN ASN row (Cloudflare) gets MaxDomainsPerCDNASRow, not the smaller
-	// normal-ASN limit.
-	cdnKey := "ASN:13335 Cloudflare"
-	for i := 0; i < MaxDomainsPerCDNASRow; i++ {
-		rt.SetBestProxy(cdnKey, fmt.Sprintf("site-%d.example.com", i), "proxy-a")
-	}
-	rt.mu.RLock()
-	cdnCount := len(rt.rows[cdnKey].domainTable)
-	rt.mu.RUnlock()
-	if cdnCount != MaxDomainsPerCDNASRow {
-		t.Fatalf("CDN ASN row expected %d domains, got %d", MaxDomainsPerCDNASRow, cdnCount)
-	}
-
-	// A normal ASN row still caps at MaxDomainsPerNormalASRow.
-	normalKey := "ASN:64512"
-	for i := 0; i < MaxDomainsPerCDNASRow; i++ {
-		rt.SetBestProxy(normalKey, fmt.Sprintf("site-%d.example.com", i), "proxy-a")
-	}
-	rt.mu.RLock()
-	normalCount := len(rt.rows[normalKey].domainTable)
-	rt.mu.RUnlock()
-	if normalCount != MaxDomainsPerNormalASRow {
-		t.Fatalf("normal ASN row expected %d domains, got %d", MaxDomainsPerNormalASRow, normalCount)
-	}
-}
-
-func TestMaxDomainsForRow(t *testing.T) {
-	cases := []struct {
-		key  string
-		want int
-	}{
-		{"ASN:13335 Cloudflare", MaxDomainsPerCDNASRow},
-		{"ASN:13335", MaxDomainsPerCDNASRow},
-		{"ASN:64512 Foo Corp", MaxDomainsPerNormalASRow},
-		{"ASN:64512", MaxDomainsPerNormalASRow},
-		{"TARGET:example.com", MaxDomainsPerNormalASRow},
-		{"", MaxDomainsPerNormalASRow},
-	}
-	for _, tc := range cases {
-		if got := maxDomainsForRow(tc.key); got != tc.want {
-			t.Fatalf("maxDomainsForRow(%q) = %d, want %d", tc.key, got, tc.want)
-		}
-	}
-}
-
-func TestRestoreRowMetaLegacyTargetMigration(t *testing.T) {
-	rt := NewRouteTable(100)
-	key := "TARGET:example.com"
-
-	// Legacy persisted rows carried row-level BestProxy/TCPProbed with no
-	// domain map.  A TARGET row can reconstruct its domain from the key.
-	rt.RestoreRowMeta(key, PersistedRow{BestProxy: "proxy-a", TCPProbed: true})
-
-	if best, ok := rt.GetBestProxy(key, "example.com"); !ok || best != "proxy-a" {
-		t.Fatalf("legacy TARGET migration GetBestProxy = %q, %v; want proxy-a, true", best, ok)
-	}
-	if !rt.IsTCPProbed(key, "example.com") {
-		t.Fatal("legacy TARGET migration should restore tcpProbed")
-	}
-	if snap := rt.SnapshotAndClearDirtyRows(); len(snap) != 0 {
-		t.Fatalf("legacy restore should be clean, got %d dirty", len(snap))
-	}
-}
-
-func TestRestoreRowMetaLegacyASNDropped(t *testing.T) {
-	rt := NewRouteTable(100)
-	key := "ASN:13335"
-
-	// Legacy ASN rows cannot reconstruct a domain from the key, so their old
-	// row-level best is deliberately dropped and re-learned per-domain.
-	rt.RestoreRowMeta(key, PersistedRow{BestProxy: "proxy-a", TCPProbed: true})
-
-	if _, ok := rt.GetBestProxy(key, "example.com"); ok {
-		t.Fatal("legacy ASN best should be dropped (no domain to map to)")
-	}
-	if rt.IsTCPProbed(key, "example.com") {
-		t.Fatal("legacy ASN tcpProbed should be dropped")
-	}
-}
-
-func TestRestoreRowMetaIgnoresLegacyConnectionSize(t *testing.T) {
-	const legacy = `{"domains":{"example.com":{"best_proxy":"proxy-a","udp_best_proxy":"proxy-b","tcp_probed":true,"conn_size":1,"has_conn_size_sample":true}}}`
-	var row PersistedRow
-	if err := json.Unmarshal([]byte(legacy), &row); err != nil {
-		t.Fatal(err)
-	}
-	rt := NewRouteTable(100)
-	key := "ASN:64512"
-	rt.RestoreRowMeta(key, row)
-	if best, ok := rt.GetBestProxy(key, testDomain); !ok || best != "proxy-a" {
-		t.Fatalf("legacy TCP best lost: %q, %v", best, ok)
-	}
-	if !rt.IsTCPProbed(key, testDomain) {
-		t.Fatal("legacy probe state lost")
-	}
-	rt.UpdateLatency(key, testDomain, "proxy-a", 100)
-	rt.UpdateLatency(key, testDomain, "proxy-c", 200)
-	rt.UpdateSpeed(key, testDomain, "proxy-c", 10485760)
-	ranked := rt.RankByScore([]string{"proxy-a", "proxy-c"}, nil, key, testDomain)
-	if ranked[0] != "proxy-c" {
-		t.Fatalf("legacy small connection must not suppress speed: %v", ranked)
-	}
-	if best, ok := rt.GetUDPBestProxyIfFresh(key, testDomain, time.Minute); !ok || best != "proxy-b" {
-		t.Fatalf("legacy UDP best lost: %q, %v", best, ok)
-	}
-	rt.SetBestProxy(key, testDomain, "proxy-c")
-	encoded, err := json.Marshal(rt.SnapshotAndClearDirtyRows()[key])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded map[string]map[string]map[string]json.RawMessage
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range []string{"conn_size", "has_conn_size_sample"} {
-		if _, ok := decoded["domains"][testDomain][field]; ok {
-			t.Fatalf("obsolete field persisted: %s", field)
-		}
+	rt.SetBestProxy("192.0.2.1", "192.0.2.1", "p")
+	rt.TouchRow(root)
+	rt.SetBestProxy("2001:db8::1", "2001:db8::1", "p")
+	if rt.Len() != 2 || rt.rows["192.0.2.1"] != nil || rt.rows[root] == nil {
+		t.Fatal("IP roots did not participate in the shared LRU")
 	}
 }

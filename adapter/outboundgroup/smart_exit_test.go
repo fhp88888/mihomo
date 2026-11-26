@@ -31,8 +31,7 @@ func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 	attachExitWatcher(t, s)
 	m := &C.Metadata{Host: "api.example.com", DstPort: 443, DstIPASN: "13335"}
 	key, domain := routeKey(m), routeDomain(m)
-	m.WildcardTarget = domain
-	m.SmartTarget = domain
+
 	s.routeTable.UpdateLatency(key, domain, untried.Name(), 1)
 	s.routeTable.SetBestProxyAndTCPProbed(key, domain, untried.Name())
 	before := s.routeTable.ProxyFailedCount(key, domain, untried.Name())
@@ -80,7 +79,7 @@ func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 	}
 	// Test the exit layer itself with no HTTP-eligible nodes. The response
 	// layer now deliberately reopens one node when every candidate is banned.
-	if got := s.exitCandidates(m, nil); len(got) != 0 {
+	if got := s.accessCandidates(m, nil); len(got) != 0 {
 		t.Fatal("class fallback resurrected HTTP banned node")
 	}
 	s.selected = a.Name()
@@ -107,7 +106,7 @@ type exitResponseProxy struct {
 	ignoreCancellation bool
 }
 
-func (p *exitResponseProxy) ExitProbe(ctx context.Context, _ bool) (*smart.ExitProbeResult, error) {
+func (p *exitResponseProxy) ExitProbe(ctx context.Context) (*smart.ExitProbeResult, error) {
 	p.probes.Add(1)
 	p.once.Do(func() { close(p.started) })
 	if p.ignoreCancellation {
@@ -158,7 +157,7 @@ func TestSmartExitProbeReplaysHeldHTTPControl(t *testing.T) {
 	a, b := newResponseProxy("a", 403), newResponseProxy("b", 403)
 	s := newResponseSmart(t, a, b, p)
 	attachExitWatcher(t, s)
-	m := &C.Metadata{Host: "api.example.com", DstPort: 443, WildcardTarget: "api.example.com", SmartTarget: "api.example.com"}
+	m := &C.Metadata{Host: "api.example.com", DstPort: 443}
 	for _, n := range []C.Proxy{a, b} {
 		s.exitWatch.Store(n.Name(), smart.ExitInfo{Region: "US", Key: n.Name()}, time.Now())
 		s.applyNodeAnswer(m, n, smart.Verdict{Action: smart.VerdictRecord, Reason: smart.ReasonRegionUnavailable, TTL: time.Minute})
@@ -198,7 +197,7 @@ func TestSmartExitDoesNotPoolRateLimitOrChallenge(t *testing.T) {
 			a, b, c := newResponseProxy("a", 403), newResponseProxy("b", 403), newResponseProxy("c", 200)
 			s := newResponseSmart(t, a, b, c)
 			attachExitWatcher(t, s)
-			m := &C.Metadata{Host: "api.example", SmartTarget: "api.example", WildcardTarget: "api.example"}
+			m := &C.Metadata{Host: "api.example"}
 			for _, p := range []C.Proxy{a, b, c} {
 				region := "US"
 				if p == c {
@@ -247,7 +246,7 @@ type targetExitTestProxy struct {
 	probes atomic.Int32
 }
 
-func (p *targetExitTestProxy) TargetExitProbe(_ context.Context, _ string, _ bool) (*smart.ExitProbeResult, error) {
+func (p *targetExitTestProxy) TargetExitProbe(_ context.Context, _ string) (*smart.ExitProbeResult, error) {
 	p.probes.Add(1)
 	return &smart.ExitProbeResult{Region: p.region, Key: p.Name()}, nil
 }
@@ -259,7 +258,7 @@ func TestSmartExitUsesTargetLabelForEvidence(t *testing.T) {
 	s := newResponseSmart(t, a, b, control)
 	attachExitWatcher(t, s)
 	host := "target.example"
-	m := &C.Metadata{Host: host, WildcardTarget: host, SmartTarget: host}
+	m := &C.Metadata{Host: host}
 	for _, p := range []*targetExitTestProxy{a, b, control} {
 		s.exitWatch.Store(p.Name(), smart.ExitInfo{Region: "HK", Key: p.Name()}, time.Now())
 	}

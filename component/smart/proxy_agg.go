@@ -61,7 +61,7 @@ func (rt *RouteTable) AggregateByProxy() ProxyAggregation {
 	// against that domain's total, the same way a row used to be the bucket
 	// before per-domain metrics were introduced.
 	for _, row := range rt.rows {
-		for _, dc := range row.domainTable {
+		for _, dc := range row.domains() {
 			var bucketTotal int64
 			for _, cell := range dc.proxies {
 				if cell.hasSample() {

@@ -25,7 +25,7 @@ func (rt *RouteTable) PromoteConnectionScore(key, domain, incumbent, challenger 
 	if row == nil {
 		return 0, 0, false
 	}
-	dc := row.domainTable[domain]
+	dc := row.domain(domain)
 	if dc == nil || dc.tcpBestProxy != incumbent || dc.bestGeneration != generation {
 		return 0, 0, false
 	}

@@ -11,8 +11,6 @@ import (
 )
 
 var (
-	targetCache *lru.LruCache[string, string]
-
 	unwrapCache *lru.LruCache[string, UnwrapMap]
 
 	recordCache *lru.LruCache[string, *AtomicStatsRecord]
@@ -60,33 +58,28 @@ func InitCache() {
 	globalCacheParams.BatchSaveThreshold = MinBatchThreshLimit
 	globalCacheParams.MaxTargets = MinTargetsLimit
 
-	targetCache = lru.New[string, string](
-		lru.WithSize[string, string](globalCacheParams.MaxTargets / 4),
-		lru.WithAge[string, string](300),
-	)
-
 	unwrapCache = lru.New[string, UnwrapMap](
-		lru.WithSize[string, UnwrapMap](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, UnwrapMap](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, UnwrapMap](1800),
 	)
 
 	recordCache = lru.New[string, *AtomicStatsRecord](
-		lru.WithSize[string, *AtomicStatsRecord](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, *AtomicStatsRecord](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, *AtomicStatsRecord](300),
 	)
 
 	dbResultCache = lru.New[string, map[string][]byte](
-		lru.WithSize[string, map[string][]byte](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, map[string][]byte](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, map[string][]byte](300),
 	)
 
 	blockedNodesCache = lru.New[string, map[string]bool](
-		lru.WithSize[string, map[string]bool](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, map[string]bool](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, map[string]bool](300),
 	)
 
 	hostStatusCache = lru.New[string, *HostStatus](
-		lru.WithSize[string, *HostStatus](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, *HostStatus](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, *HostStatus](300),
 	)
 }
@@ -345,7 +338,7 @@ func (s *Store) AdjustCacheParameters() {
 	needAdjust := isFirstRun
 
 	if !isFirstRun {
-		memoryChanged := math.Abs(memoryUsage - globalCacheParams.LastMemoryUsage) > 0.05
+		memoryChanged := math.Abs(memoryUsage-globalCacheParams.LastMemoryUsage) > 0.05
 		needAdjust = memoryChanged
 	}
 
@@ -369,7 +362,6 @@ func (s *Store) AdjustCacheParameters() {
 		globalCacheParams.BatchSaveThreshold)
 
 	cacheSize := globalCacheParams.MaxTargets / 4
-	targetCache.SetMaxSize(cacheSize)
 	unwrapCache.SetMaxSize(cacheSize)
 	recordCache.SetMaxSize(cacheSize)
 	dbResultCache.SetMaxSize(cacheSize)
@@ -383,7 +375,6 @@ func (s *Store) clearCache(level string, config string, group string) {
 	s.FlushQueue(true)
 
 	if level == "all" {
-		targetCache.Clear()
 		unwrapCache.Clear()
 		recordCache.Clear()
 		dbResultCache.Clear()
@@ -391,8 +382,6 @@ func (s *Store) clearCache(level string, config string, group string) {
 		hostStatusCache.Clear()
 		return
 	}
-
-	targetCache.Clear()
 
 	if level == "config" {
 		unwrapCache.RemoveByKeyPrefix(FormatDBKey(config) + "/")
