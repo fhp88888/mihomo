@@ -7,6 +7,7 @@ import (
 	"fmt"
 	stdhttp "net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -89,7 +90,7 @@ type responseTestProxy struct {
 	wait   func(context.Context)
 }
 
-func (p *responseTestProxy) StatusProbe(ctx context.Context, url string) (*smart.ProbeResult, error) {
+func (p *responseTestProxy) StatusProbe(ctx context.Context, url string, _ netip.Addr) (*smart.ProbeResult, error) {
 	p.probes.Add(1)
 	if p.wait != nil {
 		p.wait(ctx)
@@ -174,7 +175,7 @@ func TestSmartResponseRefusalChangesEligibilityNotQuality(t *testing.T) {
 	if s.routeTable.ProxyFailedCount(key, domain, bad.Name()) != 0 {
 		t.Fatal("HTTP refusal changed transport FailedCount")
 	}
-	nodes := s.responseCandidates(&C.Metadata{Host: "unrelated.example.com", DstIPASN: "13335"}, []C.Proxy{bad, good})
+	nodes := s.responseCandidates(&C.Metadata{Host: "unrelated.example.com", DstIPASN: "13335"}, []C.Proxy{bad, good}, true)
 	if len(nodes) != 2 {
 		t.Fatal("refusal leaked across same ASN")
 	}
@@ -187,7 +188,7 @@ func TestSmartResponseRefusalChangesEligibilityNotQuality(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
-	if len(s.responseCandidates(m, []C.Proxy{bad, good})) != 2 {
+	if len(s.responseCandidates(m, []C.Proxy{bad, good}, true)) != 2 {
 		t.Fatal("manual selection admission changed")
 	}
 	s.selected = ""
@@ -195,7 +196,7 @@ func TestSmartResponseRefusalChangesEligibilityNotQuality(t *testing.T) {
 	clone := m.Clone()
 
 	s.applyNodeAnswer(clone, bad, smart.ClassifyResponse(200, nil, nil, time.Now()))
-	if len(s.responseCandidates(m, []C.Proxy{bad, good})) != 2 {
+	if len(s.responseCandidates(m, []C.Proxy{bad, good}, true)) != 2 {
 		t.Fatal("successful recheck failed to restore eligibility")
 	}
 }
@@ -272,7 +273,7 @@ func TestSmartResponseUDPAdmissionAndShutdown(t *testing.T) {
 	if err := other.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(other.responseCandidates(meta, []C.Proxy{p})) != 1 {
+	if len(other.responseCandidates(meta, []C.Proxy{p}, true)) != 1 {
 		t.Fatal("shutdown recorded probe cancellation as a refusal")
 	}
 	other.responseMu.Lock()
@@ -318,7 +319,7 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 		{429, smart.VerdictRecord}, {302, smart.VerdictIgnore}, {403, smart.VerdictReachable}, {200, smart.VerdictReachable},
 	} {
 		status.Store(int32(tc.status))
-		verdict := s.probeVerdict(proxy, host)
+		verdict := s.probeVerdict(proxy, smart.ProbeTarget{Authority: host})
 		if verdict.Action != tc.action {
 			t.Fatalf("status=%d verdict=%+v", tc.status, verdict)
 		}
@@ -326,7 +327,7 @@ func TestSmartResponseRealTLSProbe(t *testing.T) {
 			t.Fatal("real Retry-After ignored")
 		}
 		s.applyNodeAnswer(m, proxy, verdict)
-		nodes := s.responseCandidates(m, []C.Proxy{proxy, spare})
+		nodes := s.responseCandidates(m, []C.Proxy{proxy, spare}, true)
 		if tc.action == smart.VerdictRecord && (len(nodes) != 1 || nodes[0] != spare) {
 			t.Fatal("real refusal not recorded")
 		}
@@ -349,10 +350,10 @@ func TestSmartResponseRestoresUsableCandidateForBothProtocols(t *testing.T) {
 		meta := &C.Metadata{Host: host, NetWork: network}
 		s.store.UpdateHostStatus(s.Name(), s.configName, host, meta, live.Name(),
 			s.maxFailedTimes, s.maxFailedTimes, true, true, smart.HostStatusStalled, time.Minute)
-		if got := s.responseCandidates(meta, []C.Proxy{live, spare}); len(got) != 1 || got[0] != spare {
+		if got := s.responseCandidates(meta, []C.Proxy{live, spare}, true); len(got) != 1 || got[0] != spare {
 			t.Fatalf("%v did not apply the transport exclusion", network)
 		}
-		got := s.responseCandidates(meta, []C.Proxy{dead, live})
+		got := s.responseCandidates(meta, []C.Proxy{dead, live}, true)
 		if len(got) != 2 || got[1] != live {
 			t.Fatalf("%v did not restore the only healthy candidate", network)
 		}
@@ -372,15 +373,51 @@ func TestSmartDomainSubtreeAvoidanceAdmission(t *testing.T) {
 	}
 	meta := &C.Metadata{Host: "www.example.com"}
 	proxies := []C.Proxy{bad, good}
-	if candidates := s.responseCandidates(meta, proxies); len(candidates) != 1 || candidates[0] != good {
+	if candidates := s.responseCandidates(meta, proxies, true); len(candidates) != 1 || candidates[0] != good {
 		t.Fatalf("root-wide avoidance not applied: %v", candidates)
 	}
 	s.applyNodeAnswer(meta, bad, success)
-	if candidates := s.responseCandidates(meta, proxies); len(candidates) != 2 {
+	if candidates := s.responseCandidates(meta, proxies, true); len(candidates) != 2 {
 		t.Fatalf("successful host did not recover: %v", candidates)
 	}
 	other := &C.Metadata{Host: "mail.example.com"}
-	if candidates := s.responseCandidates(other, proxies); len(candidates) != 1 || candidates[0] != good {
+	if candidates := s.responseCandidates(other, proxies, true); len(candidates) != 1 || candidates[0] != good {
 		t.Fatalf("exact recovery reopened siblings: %v", candidates)
+	}
+}
+
+func TestSmartPinnedHTTPSProbeUsesDialIPAndOriginalTLSName(t *testing.T) {
+	seen := make(chan [2]string, 1)
+	server := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		seen <- [2]string{r.Host, r.TLS.ServerName}
+		w.WriteHeader(200)
+	}))
+	defer server.Close()
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := ca.AddCertificate(string(cert)); err != nil {
+		t.Fatal(err)
+	}
+	defer ca.ResetCertificate()
+	addr := netip.MustParseAddrPort(strings.TrimPrefix(server.URL, "https://"))
+	host := server.Certificate().DNSNames[0]
+	m := (&C.Metadata{
+		Host: host, DstPort: addr.Port(), DstIP: addr.Addr(), DNSMode: C.DNSHosts,
+	}).Pure()
+	target := smart.ResponseTarget(m)
+	if target.PinnedIP != addr.Addr() || smart.ResponseTargetFromRecord(target.Record()) != target {
+		t.Fatalf("scheduled recovery lost its target: %+v", target)
+	}
+	eligible := *m
+	eligible.DstPort = 443
+	if !smart.ResponseProbeEligible(&eligible, 0, false) {
+		t.Fatal("pinned HTTPS connection cannot trigger recovery")
+	}
+	proxy := adapter.NewProxy(outbound.NewDirect())
+	s := newResponseSmart(t, proxy)
+	if verdict := s.probeVerdict(proxy, target); !verdict.ControlSuccess {
+		t.Fatalf("pinned origin could not be probed: %+v", verdict)
+	}
+	if got := <-seen; got != [2]string{target.Authority, host} {
+		t.Fatalf("HTTP Host or TLS SNI changed: %v", got)
 	}
 }

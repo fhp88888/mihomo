@@ -1345,11 +1345,11 @@ func (s *Store) GetHostStatus(group, config, wildcardTarget string, hostFailLimi
 	return
 }
 
-// RestoreEarliestHostCandidate reopens one temporary exclusion only when all
+// EarliestHostCandidate finds and optionally reopens one temporary exclusion only when all
 // eligible candidates are excluded. Selection and clearing share the host lock,
 // so concurrent callers cannot reopen different nodes from the same snapshot.
 // Zero expiry means permanent exclusion; it must never be used to restore use.
-func (s *Store) RestoreEarliestHostCandidate(group, config, target string, names []string, hostFailLimit int) string {
+func (s *Store) EarliestHostCandidate(group, config, target string, names []string, hostFailLimit int, restore bool) string {
 	if len(names) == 0 {
 		return ""
 	}
@@ -1389,8 +1389,8 @@ func (s *Store) RestoreEarliestHostCandidate(group, config, target string, names
 			chosen, earliest = name, until
 		}
 	}
-	if chosen == "" {
-		return ""
+	if chosen == "" || !restore {
+		return chosen
 	}
 	for _, cs := range hs.Codes {
 		if cs != nil {
@@ -1416,10 +1416,10 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 
 	var host string
 	if failure && newCode == 2 {
-		if metadata.Host == "" {
+		if metadata.RoutingHost() == "" {
 			return false
 		}
-		host = metadata.Host
+		host = ResponseTarget(metadata).Record()
 	}
 
 	blockTTL := HostFailureNodeTTL

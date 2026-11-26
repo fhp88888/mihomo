@@ -48,7 +48,7 @@ func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 	verdict(control)
 	verdict(a)
 	verdict(b)
-	available := s.responseCandidates(m, nodes)
+	available := s.responseCandidates(m, nodes, true)
 	if len(available) != 1 || available[0] != control {
 		t.Fatal("untried same-region candidate not deferred")
 	}
@@ -69,11 +69,11 @@ func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 	if after := s.routeTable.ProxyFailedCount(key, domain, untried.Name()); after != before {
 		t.Fatal("exit suspicion changed quality")
 	}
-	if got := s.responseCandidates(&C.Metadata{Host: "other.example.com", DstIPASN: "13335"}, nodes); len(got) != 4 {
+	if got := s.responseCandidates(&C.Metadata{Host: "other.example.com", DstIPASN: "13335"}, nodes, true); len(got) != 4 {
 		t.Fatal("inference affected another hostname in same ASN")
 	}
 	// With the control unavailable, only the untried node may get a bounded fallback.
-	got := s.responseCandidates(m, []C.Proxy{a, b, untried})
+	got := s.responseCandidates(m, []C.Proxy{a, b, untried}, true)
 	if len(got) != 1 || got[0] != untried {
 		t.Fatal("fallback bypassed explicit HTTP bans or lost usable trial")
 	}
@@ -83,12 +83,12 @@ func TestSmartExitGatePreservesHTTPBansScoreAndManual(t *testing.T) {
 		t.Fatal("class fallback resurrected HTTP banned node")
 	}
 	s.selected = a.Name()
-	if len(s.responseCandidates(m, nodes)) != 4 {
+	if len(s.responseCandidates(m, nodes, true)) != 4 {
 		t.Fatal("manual choice subject to inference")
 	}
 	s.selected = ""
 	verdict(untried)
-	if len(s.responseCandidates(m, nodes)) != 2 {
+	if len(s.responseCandidates(m, nodes, true)) != 2 {
 		t.Fatal("success failed to clear class while preserving node bans")
 	}
 	if s.exitWatch.Suspected(domain, untried.Name()) {

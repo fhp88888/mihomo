@@ -738,14 +738,14 @@ func TestTableMetaTracksLiveRowsAfterLRUEviction(t *testing.T) {
 	rt.SetBestProxy("ASN:2", testDomain, "p2")
 	rt.SetBestProxy("ASN:3", testDomain, "p3")
 
-	meta, dirty := rt.SnapshotAndClearTableMeta()
-	if !dirty {
+	meta := rt.TakePersistence().Catalog
+	if meta == nil {
 		t.Fatal("row membership changes did not dirty table metadata")
 	}
 	if len(meta.Rows) != 2 || meta.Rows[0] != "ASN:2" || meta.Rows[1] != "ASN:3" {
 		t.Fatalf("live row catalog = %v, want [ASN:2 ASN:3]", meta.Rows)
 	}
-	if _, dirty = rt.SnapshotAndClearTableMeta(); dirty {
+	if rt.TakePersistence().Catalog != nil {
 		t.Fatal("unchanged table metadata remained dirty after snapshot")
 	}
 }
@@ -1034,7 +1034,7 @@ func TestProxyCellLRUTouchMovesToBack(t *testing.T) {
 		rt.UpdateLatency(key, domain, fmt.Sprintf("proxy-%02d", i), int64(10+i))
 	}
 	// Clear dirty flags so clean-cell preference follows pure observation LRU.
-	rt.SnapshotAndClearDirty()
+	rt.TakePersistence()
 	rt.UpdateLatency(key, domain, "proxy-00", 20) // touch oldest
 	rt.UpdateLatency(key, domain, "proxy-new", 5)
 
@@ -1332,14 +1332,14 @@ func TestRowMetaDirtyTracking(t *testing.T) {
 	key := "ASN:64512"
 
 	// Fresh row: not dirty, no state.
-	if snap := rt.SnapshotAndClearDirtyRows(); len(snap) != 0 {
+	if snap := rt.TakePersistence().Rows; len(snap) != 0 {
 		t.Fatalf("expected no dirty rows on fresh table, got %d", len(snap))
 	}
 
 	// SetBestProxy marks the row dirty and snapshots the per-domain best proxy.
 	rt.SetBestProxy(key, testDomain, "proxy-a")
 	rt.SetTCPProbed(key, testDomain)
-	snap := rt.SnapshotAndClearDirtyRows()
+	snap := rt.TakePersistence().Rows
 	if len(snap) != 1 {
 		t.Fatalf("expected 1 dirty row, got %d", len(snap))
 	}
@@ -1359,13 +1359,13 @@ func TestRowMetaDirtyTracking(t *testing.T) {
 	}
 
 	// After snapshot-and-clear the row is clean again.
-	if snap = rt.SnapshotAndClearDirtyRows(); len(snap) != 0 {
+	if snap = rt.TakePersistence().Rows; len(snap) != 0 {
 		t.Fatalf("expected no dirty rows after clear, got %d", len(snap))
 	}
 
 	// MarkFailed clears the routing state and re-marks the row dirty.
 	rt.MarkFailed(key, "proxy-a", testDomain, 1.0)
-	snap = rt.SnapshotAndClearDirtyRows()
+	snap = rt.TakePersistence().Rows
 	if len(snap) != 1 {
 		t.Fatalf("expected 1 dirty row after MarkFailed, got %d", len(snap))
 	}
@@ -1390,7 +1390,7 @@ func TestRestoreRowMetaRoundtrip(t *testing.T) {
 	rt.RestoreRowMeta(key, PersistedRow{Domains: map[string]PersistedDomain{
 		testDomain: {TCPBestProxy: "proxy-a", TCPProbed: true},
 	}})
-	if snap := rt.SnapshotAndClearDirtyRows(); len(snap) != 0 {
+	if snap := rt.TakePersistence().Rows; len(snap) != 0 {
 		t.Fatalf("restored row should be clean, got %d dirty", len(snap))
 	}
 	if best, ok := rt.GetBestProxy(key, testDomain); !ok || best != "proxy-a" {
@@ -1410,13 +1410,13 @@ func TestRestoreRowMetaRoundtrip(t *testing.T) {
 	if rt.IsTCPProbed(key, testDomain) {
 		t.Fatal("IsTCPProbed should be false after second restore")
 	}
-	if snap := rt.SnapshotAndClearDirtyRows(); len(snap) != 0 {
+	if snap := rt.TakePersistence().Rows; len(snap) != 0 {
 		t.Fatalf("second restore should also be clean, got %d dirty", len(snap))
 	}
 
-	// MarkRowDirty marks a clean restored row for re-persist.
-	rt.MarkRowDirty(key)
-	if snap := rt.SnapshotAndClearDirtyRows(); len(snap) != 1 {
+	// A failed persistence marks the current root for retry.
+	rt.RetryPersistence(RoutePersistence{Rows: map[string]PersistedRow{key: {}}})
+	if snap := rt.TakePersistence().Rows; len(snap) != 1 {
 		t.Fatalf("expected 1 dirty row after MarkRowDirty, got %d", len(snap))
 	}
 }
@@ -1429,7 +1429,7 @@ func TestRowMetaRemoveProxyClearsBest(t *testing.T) {
 	rt.SetTCPProbed(key, testDomain)
 
 	rt.RemoveProxy("proxy-a")
-	snap := rt.SnapshotAndClearDirtyRows()
+	snap := rt.TakePersistence().Rows
 	if len(snap) != 1 {
 		t.Fatalf("expected 1 dirty row after RemoveProxy, got %d", len(snap))
 	}
@@ -1444,9 +1444,9 @@ func TestRowMetaRemoveProxyClearsBest(t *testing.T) {
 
 	// Removing a proxy that was never best must not mark the row dirty.
 	rt.SetBestProxy(key, testDomain, "proxy-b")
-	rt.SnapshotAndClearDirtyRows()
+	rt.TakePersistence()
 	rt.RemoveProxy("proxy-c")
-	if snap := rt.SnapshotAndClearDirtyRows(); len(snap) != 0 {
+	if snap := rt.TakePersistence().Rows; len(snap) != 0 {
 		t.Fatalf("RemoveProxy of non-best proxy marked row dirty")
 	}
 }
@@ -1533,5 +1533,51 @@ func TestDomainTreeCapacityAndHierarchy(t *testing.T) {
 	rt.SetBestProxy("2001:db8::1", "2001:db8::1", "p")
 	if rt.Len() != 2 || rt.rows["192.0.2.1"] != nil || rt.rows[root] == nil {
 		t.Fatal("IP roots did not participate in the shared LRU")
+	}
+}
+
+func TestPriorVisitsCloserHostsBeforeFarSubtreesWithMissingSamples(t *testing.T) {
+	rt := NewRouteTable(2)
+	const root = "example.com"
+	rt.UpdateTTFB(root, "a.example.com", "wanted", 42)
+	for i := 0; i < 150; i++ {
+		rt.UpdateTTFB(root, fmt.Sprintf("x%d.b.example.com", i), "other", 100)
+	}
+	prior, ok := rt.SimilarTTFBPrior(root, root, "wanted")
+	if !ok || prior.Mean != 42 {
+		t.Fatalf("nearby qualified sample was lost: %+v, %t", prior, ok)
+	}
+}
+
+func TestRoutePersistenceDoesNotResurrectEvictedOrRemovedLeaves(t *testing.T) {
+	store, path := newTestStore(t)
+	defer closeTestStore(t, path)
+	rt := NewRouteTable(1)
+	const root = "example.com"
+	rt.UpdateTTFB(root, root, "proxy", 42)
+	old := rt.TakePersistence()
+	rt.SetBestProxy("other.test", "other.test", "other")
+	rt.UpdateTTFB(root, root, "proxy", 142)
+	rt.UpdateTTFB(root, root, "removed", 99)
+	rt.SetBestProxy(root, root, "proxy")
+	for _, change := range []RoutePersistence{old, rt.TakePersistence()} {
+		if err := store.SaveRouteTree("cfg", "group", change); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rt.RemoveProxy("removed")
+	if err := store.SaveRouteTree("cfg", "group", rt.TakePersistence()); err != nil {
+		t.Fatal(err)
+	}
+	restored := NewRouteTable(1)
+	if err := store.RestoreRouteTree("cfg", "group", restored); err != nil {
+		t.Fatal(err)
+	}
+	leaf, ok := restored.ProxyTTFBPrior(root, root, "proxy")
+	if !ok || leaf.Mean != 142 {
+		t.Fatalf("root recreated with old metrics: %+v, %t", leaf, ok)
+	}
+	if _, ok := restored.ProxyTTFBPrior(root, root, "removed"); ok {
+		t.Fatal("non-Best proxy resurrected after removal")
 	}
 }

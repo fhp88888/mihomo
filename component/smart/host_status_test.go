@@ -28,7 +28,7 @@ func TestRestoreEarliestHostCandidateAtomicAndPersistent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			name := store.RestoreEarliestHostCandidate(group, cfg, target, []string{"later", "first", "permanent"}, 5)
+			name := store.EarliestHostCandidate(group, cfg, target, []string{"later", "first", "permanent"}, 5, true)
 			if name != "" {
 				if name != "first" {
 					t.Errorf("reopened %q instead of earliest eligible temporary node", name)
@@ -58,7 +58,7 @@ func TestRestoreEarliestHostCandidateAtomicAndPersistent(t *testing.T) {
 	if hs.Codes[2].FailCounts["first"] != 2 || time.Until(time.Unix(hs.Codes[2].Nodes["first"], 0)) < 14*time.Minute {
 		t.Fatal("next refusal lost the previous backoff")
 	}
-	if name := store.RestoreEarliestHostCandidate(group, cfg, target, []string{"permanent"}, 5); name != "" {
+	if name := store.EarliestHostCandidate(group, cfg, target, []string{"permanent"}, 5, true); name != "" {
 		t.Fatal("permanent exclusion was reopened")
 	}
 }

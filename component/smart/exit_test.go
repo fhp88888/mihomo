@@ -72,24 +72,30 @@ func TestExitEvidenceWindowAndBoundedRecovery(t *testing.T) {
 	if !tracker.Note("api", "US", "c", raisedAt) {
 		t.Fatal("fresh evidence did not confirm")
 	}
-	if !tracker.Defer("api", "US", "untried", raisedAt, time.Second) {
+	try := func(owner string, at time.Time, fallback bool) bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		state, allowed := tracker.trialLocked("api", "US", owner, at, time.Second, fallback)
+		if allowed {
+			tracker.claimTrialLocked("api", "US", state)
+		}
+		return allowed
+	}
+	if try("untried", raisedAt, false) {
 		t.Fatal("active class was not deferred")
 	}
-	if !tracker.TryHalfOpen("api", "US", "untried", raisedAt, time.Second) || tracker.TryHalfOpen("api", "US", "another", raisedAt, time.Second) {
+	if !try("untried", raisedAt, true) || try("another", raisedAt, true) {
 		t.Fatal("fallback not bounded to one owner")
 	}
 	expired := raisedAt.Add(probeRegionalBlockTTL + time.Second)
-	if tracker.Defer("api", "US", "recovery", expired, time.Second) {
-		t.Fatal("expired class never gets a recovery trial")
+	if !try("recovery", expired, false) || try("other", expired, false) {
+		t.Fatal("expired class did not admit exactly one recovery owner")
 	}
-	if !tracker.Defer("api", "US", "other", expired, time.Second) {
-		t.Fatal("parallel recovery not bounded")
-	}
-	if tracker.Defer("api", "US", "next", expired.Add(2*time.Second), time.Second) {
+	if !try("next", expired.Add(2*time.Second), false) {
 		t.Fatal("lease failed to release")
 	}
 	tracker.Clear("api", "US")
-	if tracker.Defer("api", "US", "other", expired, time.Second) {
+	if !try("other", expired, false) {
 		t.Fatal("clear retained recovery gate")
 	}
 }

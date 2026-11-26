@@ -80,6 +80,7 @@ type rowEntry struct {
 }
 
 type domainNode struct {
+	parent   *domainNode
 	cell     *domainCell
 	children *orderedmap.OrderedMap[string, *domainNode]
 }
@@ -121,7 +122,7 @@ func (r *rowEntry) node(domain string, create bool) *domainNode {
 			if node.children == nil {
 				node.children = orderedmap.New[string, *domainNode]()
 			}
-			next = &domainNode{}
+			next = &domainNode{parent: node}
 			node.children.Set(label, next)
 		}
 		node = next
@@ -159,38 +160,41 @@ func (r *rowEntry) domains() []*domainCell {
 	return cells
 }
 
-const maxPriorNeighbors = 64
+const maxPriorInspections = 128
+const maxPriorSamples = 8
 
-// nearby visits the closest branch before the rest of the root and bounds work
-// even when a domain has many subdomains.
+// nearby traverses the tree by edge distance, inspecting at most a fixed
+// number of nodes. Missing buckets start from their nearest existing ancestor.
 func (r *rowEntry) nearby(domain string) []*domainCell {
+	start := r.node(domain, false)
+	for start == nil {
+		i := strings.IndexByte(domain, '.')
+		if i < 0 || domain == r.key {
+			start = &r.root
+			break
+		}
+		domain = domain[i+1:]
+		start = r.node(domain, false)
+	}
+	type step struct{ node, from *domainNode }
+	queue := []step{{node: start}}
 	var cells []*domainCell
-	seen := make(map[*domainCell]struct{})
-	add := func(cell *domainCell) bool {
-		if cell != nil {
-			if _, exists := seen[cell]; !exists {
-				seen[cell] = struct{}{}
-				cells = append(cells, cell)
-			}
+	for i := 0; i < len(queue); i++ {
+		node, from := queue[i].node, queue[i].from
+		if node.cell != nil {
+			cells = append(cells, node.cell)
 		}
-		return len(cells) < maxPriorNeighbors
-	}
-	add(r.domain(domain))
-	parent := &r.root
-	if prefix := strings.TrimSuffix(domain, "."+r.key); prefix != domain {
-		parent = r.node(prefix[strings.LastIndexByte(prefix, '.')+1:]+"."+r.key, false)
-		if parent != nil {
-			add(parent.cell)
+		if len(queue) == maxPriorInspections {
+			continue
 		}
-	}
-	add(r.root.cell)
-	if parent != nil && parent != &r.root && !parent.visit(add) {
-		return cells
-	}
-	if r.root.children != nil {
-		for child := r.root.children.Newest(); child != nil; child = child.Prev() {
-			if child.Value != parent && !child.Value.visit(add) {
-				break
+		if node.parent != nil && node.parent != from {
+			queue = append(queue, step{node.parent, node})
+		}
+		if node.children != nil {
+			for child := node.children.Newest(); child != nil && len(queue) < maxPriorInspections; child = child.Prev() {
+				if child.Value != from {
+					queue = append(queue, step{child.Value, node})
+				}
 			}
 		}
 	}
@@ -868,7 +872,6 @@ func (rt *RouteTable) SimilarFailedCount(key, domain, proxy string) float64 {
 	}
 	type neighbor struct {
 		value, weight float64
-		domain        string
 	}
 	neighbors := make([]neighbor, 0)
 	current := row.domain(domain)
@@ -878,19 +881,13 @@ func (rt *RouteTable) SimilarFailedCount(key, domain, proxy string) float64 {
 			continue
 		}
 		if weight := similarDomainWeight(domain, dc.domainName, current, dc); weight > 0 {
-			neighbors = append(neighbors, neighbor{cell.FailedCount, weight, dc.domainName})
+			neighbors = append(neighbors, neighbor{cell.FailedCount, weight})
+			if len(neighbors) == maxPriorSamples {
+				break
+			}
 		}
 	}
-	// Deterministic ties prevent map iteration from changing the selected eight.
-	sort.Slice(neighbors, func(i, j int) bool {
-		if neighbors[i].weight != neighbors[j].weight {
-			return neighbors[i].weight > neighbors[j].weight
-		}
-		return neighbors[i].domain < neighbors[j].domain
-	})
-	if len(neighbors) > 8 {
-		neighbors = neighbors[:8]
-	}
+
 	total, sum := 0.0, 0.0
 	for _, n := range neighbors {
 		total += n.weight
@@ -944,7 +941,6 @@ func (rt *RouteTable) similarTTFBPriorLocked(key, domain, proxy string, cutoff t
 	}
 	type neighbor struct {
 		value, weight float64
-		domain        string
 	}
 	neighbors := make([]neighbor, 0)
 	current := row.domain(domain)
@@ -954,21 +950,16 @@ func (rt *RouteTable) similarTTFBPriorLocked(key, domain, proxy string, cutoff t
 			continue
 		}
 		if weight := similarDomainWeight(domain, dc.domainName, current, dc); weight > 0 {
-			neighbors = append(neighbors, neighbor{float64(cell.TTFB), weight, dc.domainName})
+			neighbors = append(neighbors, neighbor{float64(cell.TTFB), weight})
+			if len(neighbors) == maxPriorSamples {
+				break
+			}
 		}
 	}
 	if len(neighbors) == 0 {
 		return TTFBPrior{}, false
 	}
-	sort.Slice(neighbors, func(i, j int) bool {
-		if neighbors[i].weight == neighbors[j].weight {
-			return neighbors[i].domain < neighbors[j].domain
-		}
-		return neighbors[i].weight > neighbors[j].weight
-	})
-	if len(neighbors) > 8 {
-		neighbors = neighbors[:8]
-	}
+
 	total, mean := 0.0, 0.0
 	for _, n := range neighbors {
 		total, mean = total+n.weight, mean+n.value*n.weight
@@ -1559,64 +1550,80 @@ func (rt *RouteTable) DecayFailedCounts() int {
 	return dirtyCount
 }
 
-// SnapshotAndClearDirty atomically snapshots all dirty cells and clears them
-// in a single lock window. Returns a deep copy of each cell's persisted fields
-// so the caller can serialize without holding the lock and without risk of
-// data races with concurrent writers.
-//
-// The map key is "{routeKey}\x00{domain}\x00{proxyName}".
-func (rt *RouteTable) SnapshotAndClearDirty() map[string]PersistedCell {
+// RoutePersistence is one consistent set of changes for a database transaction.
+type RoutePersistence struct {
+	Cells   map[string]PersistedCell
+	Rows    map[string]PersistedRow
+	Catalog *PersistedTable
+}
+
+func (rt *RouteTable) TakePersistence() RoutePersistence {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	snapshot := make(map[string]PersistedCell)
+	change := RoutePersistence{Cells: make(map[string]PersistedCell), Rows: make(map[string]PersistedRow)}
 	for key, row := range rt.rows {
-		for _, dc := range row.domains() {
-			domain := dc.domainName
-			for _, cell := range dc.proxies {
-				if cell.Dirty {
-					row.rowDirty = true
-					cellKey := key + "\x00" + domain + "\x00" + cell.Name
-					snapshot[cellKey] = PersistedCell{
-						Latency:          cell.Latency,
-						TTFB:             cell.TTFB,
-						PkgLoss:          cell.PkgLoss,
-						Speed:            cell.Speed,
-						Jitter:           cell.Jitter,
-						UseCount:         cell.UseCount,
-						FailedCount:      cell.FailedCount,
-						HasLatencySample: cell.HasLatencySample,
-						HasTTFBSample:    cell.HasTTFBSample,
-						HasPkgLossSample: cell.HasPkgLossSample,
-						HasSpeedSample:   cell.HasSpeedSample,
-						HasJitterSample:  cell.HasJitterSample,
+		cells := row.domains()
+		for _, dc := range cells {
+			for _, leaf := range dc.proxies {
+				if leaf.Dirty {
+					change.Cells[key+"/"+dc.domainName+"/"+leaf.Name] = PersistedCell{
+						Latency: leaf.Latency, TTFB: leaf.TTFB, PkgLoss: leaf.PkgLoss, Speed: leaf.Speed,
+						Jitter: leaf.Jitter, UseCount: leaf.UseCount, FailedCount: leaf.FailedCount,
+						HasLatencySample: leaf.HasLatencySample, HasTTFBSample: leaf.HasTTFBSample,
+						HasPkgLossSample: leaf.HasPkgLossSample, HasSpeedSample: leaf.HasSpeedSample,
+						HasJitterSample: leaf.HasJitterSample,
 					}
-					cell.Dirty = false
+					leaf.Dirty = false
+					row.rowDirty = true
+				}
+			}
+		}
+		if !row.rowDirty {
+			continue
+		}
+		domains := make(map[string]PersistedDomain, len(cells))
+		for _, dc := range cells {
+			proxies := make([]string, 0, len(dc.proxies))
+			for _, proxy := range dc.proxyOrder {
+				if leaf := dc.proxies[proxy]; leaf != nil && (leaf.hasData() || leaf.UseCount > 0) {
+					proxies = append(proxies, proxy)
+				}
+			}
+			domains[dc.domainName] = PersistedDomain{
+				Proxies: proxies, TCPBestProxy: dc.tcpBestProxy, UDPBestProxy: dc.udpBestProxy,
+				TCPEvaluatedAt: dc.tcpEvaluatedAt, UDPEvaluatedAt: dc.udpEvaluatedAt, TCPProbed: dc.tcpProbed,
+			}
+		}
+		change.Rows[key] = PersistedRow{Domains: domains}
+		row.rowDirty = false
+	}
+	if rt.tableDirty {
+		change.Catalog = &PersistedTable{Rows: append([]string(nil), rt.lruOrder...)}
+		rt.tableDirty = false
+	}
+	return change
+}
+
+// RetryPersistence marks current records for retry without copying old values into the tree.
+func (rt *RouteTable) RetryPersistence(change RoutePersistence) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for key := range change.Rows {
+		if row := rt.rows[key]; row != nil {
+			row.rowDirty = true
+		}
+	}
+	for key := range change.Cells {
+		parts := strings.SplitN(key, "/", 3)
+		if row := rt.rows[parts[0]]; row != nil {
+			if dc := row.domain(parts[1]); dc != nil {
+				if leaf := dc.proxies[parts[2]]; leaf != nil {
+					leaf.Dirty = true
 				}
 			}
 		}
 	}
-	return snapshot
-}
-
-// MarkDirty sets the dirty flag on a cell so it will be included in the next
-// periodic persist cycle.  Unlike RestoreRow, it does not touch cell data,
-// LRU order, or the Score field.
-func (rt *RouteTable) MarkDirty(key, domain, proxy string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return
-	}
-	dc := row.domain(domain)
-	if dc == nil {
-		return
-	}
-	cell, ok := dc.proxies[proxy]
-	if !ok {
-		return
-	}
-	cell.Dirty = true
+	rt.tableDirty = rt.tableDirty || change.Catalog != nil
 }
 
 // PersistedCell is the JSON-serializable form of a proxyCell meant for DB storage.
@@ -1689,25 +1696,6 @@ type PersistedTable struct {
 	Rows []string `json:"rows"`
 }
 
-// SnapshotAndClearTableMeta returns the current live row set when row
-// membership changed since the last snapshot.
-func (rt *RouteTable) SnapshotAndClearTableMeta() (PersistedTable, bool) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if !rt.tableDirty {
-		return PersistedTable{}, false
-	}
-	rows := append([]string(nil), rt.lruOrder...)
-	rt.tableDirty = false
-	return PersistedTable{Rows: rows}, true
-}
-
-func (rt *RouteTable) MarkTableDirty() {
-	rt.mu.Lock()
-	rt.tableDirty = true
-	rt.mu.Unlock()
-}
-
 // RestoreRowMeta restores a row's per-domain routing state (bestProxy,
 // tcpProbed) from previously persisted data.  The restored row is marked clean
 // so it won't be flushed until its state actually changes.
@@ -1736,54 +1724,6 @@ func (rt *RouteTable) RestoreRowMeta(key string, pr PersistedRow) {
 	row.lastUsed = now
 }
 
-// SnapshotAndClearDirtyRows atomically snapshots all rows whose routing state
-// changed and clears their dirty flag in a single lock window.  Returns a deep
-// copy of each row's per-domain persisted fields so the caller can serialize
-// without holding the lock.  The map key is the route key.
-func (rt *RouteTable) SnapshotAndClearDirtyRows() map[string]PersistedRow {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	snapshot := make(map[string]PersistedRow)
-	for key, row := range rt.rows {
-		if row.rowDirty {
-			cells := row.domains()
-			domains := make(map[string]PersistedDomain, len(cells))
-			for _, cell := range cells {
-				proxies := make([]string, 0, len(cell.proxies))
-				for _, proxy := range cell.proxyOrder {
-					if leaf := cell.proxies[proxy]; leaf != nil && (leaf.Dirty || leaf.hasData() || leaf.UseCount > 0) {
-						proxies = append(proxies, proxy)
-					}
-				}
-				domains[cell.domainName] = PersistedDomain{
-					Proxies:        proxies,
-					TCPBestProxy:   cell.tcpBestProxy,
-					UDPBestProxy:   cell.udpBestProxy,
-					TCPEvaluatedAt: cell.tcpEvaluatedAt,
-					UDPEvaluatedAt: cell.udpEvaluatedAt,
-					TCPProbed:      cell.tcpProbed,
-				}
-			}
-			snapshot[key] = PersistedRow{Domains: domains}
-			row.rowDirty = false
-		}
-	}
-	return snapshot
-}
-
-// MarkRowDirty sets the dirty flag on a row so its routing state will be
-// persisted on the next cycle.  Unlike RestoreRowMeta, it does not touch the
-// row's state, LRU order, or lastUsed.
-func (rt *RouteTable) MarkRowDirty(key string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return
-	}
-	row.rowDirty = true
-}
-
 // RemoveProxy removes a proxy from all rows (e.g., when it leaves the provider).
 func (rt *RouteTable) RemoveProxy(name string) {
 	rt.mu.Lock()
@@ -1791,7 +1731,10 @@ func (rt *RouteTable) RemoveProxy(name string) {
 	for _, row := range rt.rows {
 		for _, dc := range row.domains() {
 
-			delete(dc.proxies, name)
+			if _, exists := dc.proxies[name]; exists {
+				delete(dc.proxies, name)
+				row.rowDirty = true
+			}
 			for i, proxyName := range dc.proxyOrder {
 				if proxyName == name {
 					dc.proxyOrder = append(dc.proxyOrder[:i], dc.proxyOrder[i+1:]...)
