@@ -35,27 +35,20 @@ const (
 	smartBestTag                = "Best"
 )
 
-// routeKey returns the route table key for a connection's metadata:
-// "ASN:<number> <org>" when ASN is available, otherwise "TARGET:<effective-target>".
 func routeKey(metadata *C.Metadata) string {
-	if dst := metadata.DstIPASN; dst != "0" && dst != "" && dst != "unknown" {
-		return "ASN:" + dst
-	}
+	return smart.RouteFamily(targetHost(metadata))
+}
 
-	target := smart.GetEffectiveTarget(metadata.Host, metadata.DstIP.String())
-	if metadata.SmartTarget == "" {
-		metadata.SmartTarget = target
+func targetHost(metadata *C.Metadata) string {
+	host := metadata.RoutingHost()
+	if host == "" {
+		return metadata.DstIP.Unmap().String()
 	}
-	return "TARGET:" + target
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 func routeDomain(metadata *C.Metadata) string {
-	if metadata.Host == "" {
-		return metadata.DstIP.String()
-	}
-	// Keep the full hostname as the local decision key. Related hosts still
-	// share weighted evidence through RouteFamily and SimilarTTFBPrior.
-	return strings.ToLower(strings.TrimSuffix(metadata.Host, "."))
+	return smart.DomainBucket(targetHost(metadata))
 }
 
 // tcpRoute implements the TCP routing strategy using the route table and probe coordinator.
@@ -76,7 +69,7 @@ func (s *Smart) tcpRoute(ctx context.Context, metadata *C.Metadata) (C.Conn, err
 		return nil, fmt.Errorf("selected proxy %q not found", s.selected)
 	}
 
-	proxies = s.responseCandidates(metadata, proxies)
+	proxies = s.responseCandidates(metadata, proxies, true)
 	if len(proxies) == 0 {
 		return nil, errors.New("no accessible proxies for target")
 	}
@@ -98,7 +91,7 @@ func (s *Smart) routeWithBusinessExploration(ctx context.Context, m *C.Metadata,
 		if err := s.waitForHealthRecovery(ctx); err != nil {
 			return nil, err
 		}
-		ps = s.responseCandidates(m, s.GetProxies(true))
+		ps = s.responseCandidates(m, s.GetProxies(true), true)
 		for _, p := range ps {
 			if p.AliveForTestUrl(s.testUrl) {
 				healthy = append(healthy, p)
@@ -553,8 +546,16 @@ func raceStaggered(ctx context.Context, ordered []C.Proxy, wg *sync.WaitGroup,
 	return nil, nil, 0, nil
 }
 
+var errSmartAccessTrial = errors.New("smart access trial is unavailable")
+
 // dialTCP dials a known proxy and holds a dial failure for confirmation by a later different-node success.
 func (s *Smart) dialTCP(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, key string) (C.Conn, int64, error) {
+	if ctx.Err() != nil {
+		return nil, 0, ctx.Err()
+	}
+	if !s.admitAccessTrial(metadata, proxy.Name()) {
+		return nil, 0, errSmartAccessTrial
+	}
 	dialCtx, timer := dialer.WithConnTimer(ctx)
 	start := time.Now()
 	conn, err := proxy.DialContext(dialCtx, metadata)
@@ -696,7 +697,7 @@ func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, conne
 }
 
 func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, incumbent, challenger string, refreshAfterSample bool) C.Conn {
-	if s.exitWatch != nil && metadata.Host != "" && metadata.DstPort == 443 && metadata.Type != C.INNER && s.selected == "" {
+	if s.exitWatch != nil && metadata.RoutingHost() != "" && metadata.DstPort == 443 && metadata.Type != C.INNER && s.selected == "" {
 		s.exitWatch.MaybeProbe(s.ctx, proxy)
 	}
 	key := routeKey(metadata)
@@ -743,7 +744,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			return
 		}
 		if n <= 0 {
-			if s.nodeBlocked(domain, proxy.Name()) {
+			if s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 				return
 			}
 			// Failed first reads are reliability evidence, not TTFB samples.
@@ -767,12 +768,12 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		}
 		firstReadLatency.Store(ttfb)
 		if !dialStarted.IsZero() {
-			s.confirmStalled(domain, proxy.Name(), dialStarted, time.Now())
+			s.confirmStalled(targetHost(metadata), proxy.Name(), dialStarted, time.Now())
 		}
 		s.trace.update(func(data *smartTraceSummary) { data.ttfbMS = append(data.ttfbMS, ttfb) })
 		log.Infoln("[Smart] established key=%s target=%s proxy=%s latency=%dms tcp_connect=%dms ttfb=%dms",
 			key, domain, proxy.Name(), connectTime, tcpConnectTime.Milliseconds(), ttfb)
-		if s.nodeBlocked(domain, proxy.Name()) {
+		if s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 			return
 		}
 		baseline, baselineOK := s.explorationBaseline(key, domain, incumbent, challenger)
@@ -834,7 +835,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 				s.trace.update(func(data *smartTraceSummary) { data.speedBPS = append(data.speedBPS, speed) })
 			}
 		}
-		if sampled && tracker != nil && !s.nodeBlocked(domain, proxy.Name()) {
+		if sampled && tracker != nil && !s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 			info := tracker.Info()
 			scoreSample.Speed = float64(speed)
 			scoreSample.HasSpeed = speed > 0
@@ -858,7 +859,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 						lossEMA = s.routeTable.UpdatePkgLoss(key, domain, proxy.Name(), lossRate)
 					}
 					if lossRate >= 0.10 || (lossRate >= 0.05 && lossEMA >= 0.05) {
-						s.noteHighRetransmission(domain, proxy.Name(), source, time.Now())
+						s.noteHighRetransmission(targetHost(metadata), proxy.Name(), source, time.Now())
 					}
 				}
 			}
@@ -875,14 +876,14 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 
 		}
 
-		if sampled && challenger != "" && incumbent != "" && proxy.Name() != incumbent && (s.ctx == nil || s.ctx.Err() == nil) && !s.nodeBlocked(domain, proxy.Name()) {
+		if sampled && challenger != "" && incumbent != "" && proxy.Name() != incumbent && (s.ctx == nil || s.ctx.Err() == nil) && !s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 			candidateScore, bestScore, promoted := s.routeTable.PromoteConnectionScore(key, domain, incumbent, proxy.Name(), doubtBaseline.Generation, scoreSample)
 			log.Infoln("[SmartScore] target=%s challenger=%s incumbent=%s ttfb=%d speed=%.0f has_speed=%t has_loss=%t candidate_score=%.6f best_score=%.6f promoted=%t", domain, proxy.Name(), incumbent, firstRead, scoreSample.Speed, scoreSample.HasSpeed, scoreSample.HasPkgLoss, candidateScore, bestScore, promoted)
 		}
 
 		// A terminal first read has already been classified above. Only a
 		// handshake-write failure without a first read remains to classify.
-		if !firstReadObserved.Load() && !s.ignoreFirstReadFailure(readErr) && !s.nodeBlocked(domain, proxy.Name()) {
+		if !firstReadObserved.Load() && !s.ignoreFirstReadFailure(readErr) && !s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 			if readErr != nil {
 				s.trace.update(func(data *smartTraceSummary) { data.failures++ })
 			}
@@ -894,10 +895,10 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		if tracker != nil && metadata.Type != C.INNER && s.store != nil && s.selected == "" &&
 			(s.ctx == nil || s.ctx.Err() == nil) && firstRead == 0 && firstWrite > 0 &&
 			time.Since(start)-time.Duration(firstWrite-1) >= smartStalledDuration &&
-			(metadata.Host == "" || metadata.DstPort == 443) && !s.nodeBlocked(domain, proxy.Name()) {
+			(metadata.Host == "" || metadata.DstPort == 443) && !s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 			info := tracker.Info()
 			if info.UploadTotal.Load() > 0 && info.DownloadTotal.Load() == 0 {
-				s.pendingFailureAt(smartPendingFailure{key: key, domain: domain, proxy: proxy.Name(), stalled: true}, time.Now())
+				s.pendingFailureAt(smartPendingFailure{key: key, domain: targetHost(metadata), proxy: proxy.Name(), stalled: true}, time.Now())
 			}
 		}
 
@@ -969,7 +970,7 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 		return nil, errors.New("selected proxy not found or does not support UDP")
 	}
 
-	proxies = s.responseCandidates(metadata, proxies)
+	proxies = s.responseCandidates(metadata, proxies, true)
 	if len(proxies) == 0 {
 		return nil, errors.New("no accessible proxies for target")
 	}
@@ -988,7 +989,7 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 			if err := s.waitForHealthRecovery(ctx); err != nil {
 				return nil, err
 			}
-			for _, p := range s.responseCandidates(metadata, s.GetProxies(true)) {
+			for _, p := range s.responseCandidates(metadata, s.GetProxies(true), true) {
 				if p.SupportUDP() && p.AliveForTestUrl(s.testUrl) {
 					udpProxies = append(udpProxies, p)
 				}
@@ -1016,7 +1017,7 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 				if errors.Is(err, iface.ErrIfaceNotFound) {
 					log.Debugln("[Smart] UDP route key=%s target=%s proxy=%s local interface failure: %v",
 						key, domain, bestName, err)
-				} else {
+				} else if !errors.Is(err, errSmartAccessTrial) {
 					s.deferFailure(key, domain, bestName, true, 1.0)
 				}
 				failedBest = bestName
@@ -1056,6 +1057,12 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 
 // dialUDPAndWrap dials a UDP proxy and wraps the packet conn for latency collection.
 func (s *Smart) dialUDPAndWrap(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, key, domain string, evaluated bool) (C.PacketConn, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !s.admitAccessTrial(metadata, proxy.Name()) {
+		return nil, errSmartAccessTrial
+	}
 	start := time.Now()
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	connectTime := time.Since(start).Milliseconds()

@@ -152,11 +152,10 @@ func TestDoubtUsesExistingHostTimerAndSkipsFeedback(t *testing.T) {
 	if before != after {
 		t.Fatal("excluded connection changed history")
 	}
-	if got := s.responseCandidates(m, []C.Proxy{p, q}); len(got) != 1 || got[0].Name() != "q" {
+	if got := s.responseCandidates(m, []C.Proxy{p, q}, true); len(got) != 1 || got[0].Name() != "q" {
 		t.Fatal("existing filter did not exclude node")
 	}
 	recovery := m.Clone()
-	recovery.WildcardTarget, recovery.SmartTarget = domain, domain
 	s.applyNodeAnswer(recovery, p, smart.Verdict{Action: smart.VerdictReachable})
 	serve(90)
 	after, _ = s.routeTable.ProxyTTFBPrior(key, domain, "p")

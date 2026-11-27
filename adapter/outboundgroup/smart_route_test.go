@@ -40,7 +40,7 @@ func TestCheckEarlyDeath(t *testing.T) {
 
 	setup := func() (*Smart, float64) {
 		rt := smart.NewRouteTable(smart.DefaultMaxRows)
-		rt.RestoreRow(key, "example.com", proxyName, smart.PersistedCell{})
+		rt.UpdateLatency(key, "example.com", proxyName, 0)
 		s := &Smart{routeTable: rt}
 		return s, routeFailedCount(t, rt, key, "example.com", proxyName)
 	}
@@ -118,7 +118,7 @@ func TestCheckResetByPeer(t *testing.T) {
 
 	setup := func() (*Smart, float64) {
 		rt := smart.NewRouteTable(smart.DefaultMaxRows)
-		rt.RestoreRow(key, "example.com", proxyName, smart.PersistedCell{})
+		rt.UpdateLatency(key, "example.com", proxyName, 0)
 		s := &Smart{routeTable: rt}
 		return s, routeFailedCount(t, rt, key, "example.com", proxyName)
 	}
@@ -160,93 +160,34 @@ func TestCheckResetByPeer(t *testing.T) {
 	})
 }
 
-// TestRouteKey verifies the route table key selection rules:
-//   - ASN available and valid: "ASN:<number> <org>" (e.g. "ASN:2497 KDDI")
-//   - ASN lookup failed ("0" or "unknown"): "TARGET:<effective-target>"
 func TestRouteKey(t *testing.T) {
-	mkMeta := func(host string, dstIP string, asn string) *C.Metadata {
-		ip, err := netip.ParseAddr(dstIP)
-		if err != nil {
-			t.Fatalf("bad test dstIP %q: %v", dstIP, err)
-		}
-		return &C.Metadata{
-			Host:        host,
-			DstIP:       ip,
-			DstIPASN:    asn,
-			SmartTarget: "",
+	for _, tc := range []struct {
+		metadata     C.Metadata
+		root, domain string
+	}{
+		{C.Metadata{Host: "V2.Load.API.Example.CO.UK.", DstIPASN: "64500"}, "example.co.uk", "load.api.example.co.uk"},
+		{C.Metadata{Host: "api.example.com", DstIPASN: "unknown"}, "example.com", "api.example.com"},
+		{C.Metadata{DstIP: netip.MustParseAddr("192.0.2.10"), DstIPASN: "64501"}, "192.0.2.10", "192.0.2.10"},
+		{C.Metadata{DstIP: netip.MustParseAddr("2001:db8::10")}, "2001:db8::10", "2001:db8::10"},
+	} {
+		if root, domain := routeKey(&tc.metadata), routeDomain(&tc.metadata); root != tc.root || domain != tc.domain {
+			t.Errorf("root/domain = %s/%s, want %s/%s", root, domain, tc.root, tc.domain)
 		}
 	}
+}
 
-	// The target cache may already be initialised by a previous test run.
-	// Assert the route-key contract against the effective target, not cache state.
-	effectiveTarget := smart.GetEffectiveTarget("www.example.com", "1.2.3.4")
-	t.Run("regular ASN keeps org name in key", func(t *testing.T) {
-		// A non-CDN ASN (e.g. a residential ISP) shares one row across all
-		// targets in that ASN — the domain is not part of the key, but the
-		// org name is stored with the ASN so the route table surfaces the
-		// full "2497 KDDI" identity.
-		m := mkMeta("www.example.com", "1.2.3.4", "2497 "+"KDDI")
-		if got := routeKey(m); got != "ASN:2497 KDDI" {
-			t.Fatalf("routeKey = %q, want %q", got, "ASN:2497 KDDI")
+func TestSmartRouteRetainsHostnameForIPDial(t *testing.T) {
+	for _, mode := range []C.DNSMode{C.DNSMapping, C.DNSHosts} {
+		metadata := (&C.Metadata{
+			Host: "v2.load.api.example.com", DstIP: netip.MustParseAddr("192.0.2.10"), DNSMode: mode,
+		}).Pure()
+		if metadata.String() != "192.0.2.10" {
+			t.Fatalf("outbound target changed: %s", metadata.String())
 		}
-	})
-
-	t.Run("asn lookup failed becomes TARGET", func(t *testing.T) {
-		// getASNCode writes "0" when resolution fails; routeKey must fall back
-		// to the TARGET form keyed by the effective target.
-		m := mkMeta("www.example.com", "1.2.3.4", "0")
-		if got := routeKey(m); got != "TARGET:"+effectiveTarget {
-			t.Fatalf("routeKey = %q, want %q", got, "TARGET:"+effectiveTarget)
+		if root, domain := routeKey(metadata), routeDomain(metadata); root != "example.com" || domain != "load.api.example.com" {
+			t.Fatalf("known hostname fell back to IP bucket: %s/%s", root, domain)
 		}
-		// SmartTarget should be populated so the close callback (which re-derives
-		// the key) agrees with the route-time key.
-		if m.SmartTarget != effectiveTarget {
-			t.Fatalf("SmartTarget = %q, want %q", m.SmartTarget, effectiveTarget)
-		}
-	})
-
-	t.Run("legacy unknown sentinel also becomes TARGET", func(t *testing.T) {
-		// rules/common/ipasn.go still writes "unknown" when the ASN rule
-		// matches nothing; routeKey treats it the same as "0".
-		m := mkMeta("www.example.com", "1.2.3.4", "unknown")
-		if got := routeKey(m); got != "TARGET:"+effectiveTarget {
-			t.Fatalf("routeKey = %q, want %q", got, "TARGET:"+effectiveTarget)
-		}
-	})
-
-	t.Run("rule descriptor SmartTarget still keys by effective target", func(t *testing.T) {
-		// The tunnel pre-populates SmartTarget with a rule descriptor (e.g.
-		// "DomainSuffix [example.com]"). routeKey must key the row by the
-		// effective target, not the descriptor, so the same site reached via
-		// different rules shares one row.
-		m := mkMeta("www.example.com", "1.2.3.4", "0")
-		m.SmartTarget = "DomainSuffix [example.com]"
-		if got := routeKey(m); got != "TARGET:"+effectiveTarget {
-			t.Fatalf("routeKey = %q, want %q", got, "TARGET:"+effectiveTarget)
-		}
-		// The descriptor must be preserved (not overwritten) — it feeds stats.
-		if m.SmartTarget != "DomainSuffix [example.com]" {
-			t.Fatalf("SmartTarget = %q, want rule descriptor preserved", m.SmartTarget)
-		}
-	})
-
-	t.Run("cdn ASN is not special-cased", func(t *testing.T) {
-		// 13335 = Cloudflare, listed in CdnASNs. The CDN key form is gone, so
-		// Cloudflare targets key by ASN+org like any other ASN.
-		m := mkMeta("www.cloudflare.com", "1.2.3.4", "13335 Cloudflare")
-		if got := routeKey(m); got != "ASN:13335 Cloudflare" {
-			t.Fatalf("routeKey = %q, want %q", got, "ASN:13335 Cloudflare")
-		}
-	})
-
-	t.Run("ip-only traffic falls back to the ip", func(t *testing.T) {
-		// No host: GetEffectiveTarget passes the IP through, and the key still
-		// carries the TARGET form when ASN resolution failed.
-		m := mkMeta("", "1.2.3.4", "0")
-		if got := routeKey(m); got != "TARGET:1.2.3.4" {
-			t.Fatalf("routeKey = %q, want %q", got, "TARGET:1.2.3.4")
-		}
-	})
+	}
 }
 
 // TestRouteDomain verifies that the per-domain key is the full hostname,

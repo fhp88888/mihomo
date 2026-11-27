@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,7 +92,7 @@ type (
 	}
 
 	StatusProber interface {
-		StatusProbe(ctx context.Context, rawURL string) (*ProbeResult, error)
+		StatusProbe(ctx context.Context, rawURL string, pinnedIP netip.Addr) (*ProbeResult, error)
 	}
 
 	probeNodeState struct {
@@ -468,10 +469,61 @@ func TryStartProbe() (func(), bool) {
 // A connection that downloaded almost nothing may have been answered with an error or limit page.
 func ResponseProbeEligible(metadata *C.Metadata, downloadTotalMB float64, isUDP bool) bool {
 	return !isUDP &&
-		metadata.Host != "" &&
+		metadata.RoutingHost() != "" &&
 		metadata.Type != C.INNER &&
 		metadata.DstPort == 443 &&
 		downloadTotalMB < responseProbeDownloadThresholdMB
+}
+
+// ProbeTarget keeps HTTPS identity and an explicitly selected dial IP separate.
+type ProbeTarget struct {
+	Authority string
+	PinnedIP  netip.Addr
+}
+
+func ResponseTarget(metadata *C.Metadata) ProbeTarget {
+	host := metadata.RoutingHost()
+	target := ProbeTarget{Authority: host}
+	if host != "" && metadata.DstPort != 0 && metadata.DstPort != 443 {
+		target.Authority = net.JoinHostPort(host, strconv.Itoa(int(metadata.DstPort)))
+	}
+	if metadata.Host == "" && host != "" {
+		target.PinnedIP = metadata.DstIP
+	}
+	return target
+}
+
+// Record preserves the pin for scheduled recovery probes. Host-only records
+// have the same representation as before.
+func (t ProbeTarget) Record() string {
+	if t.PinnedIP.IsValid() {
+		return t.Authority + "/" + t.PinnedIP.String()
+	}
+	return t.Authority
+}
+
+func ResponseTargetFromRecord(record string) ProbeTarget {
+	authority, ip, _ := strings.Cut(record, "/")
+	pinned, _ := netip.ParseAddr(ip)
+	return ProbeTarget{Authority: authority, PinnedIP: pinned}
+}
+
+func (t ProbeTarget) Metadata() *C.Metadata {
+	m := &C.Metadata{Host: t.Authority}
+	if t.PinnedIP.IsValid() {
+		host, port, err := net.SplitHostPort(t.Authority)
+		if err == nil {
+			m.Host = host
+			n, _ := strconv.ParseUint(port, 10, 16)
+			m.DstPort = uint16(n)
+		} else {
+			m.DstPort = 443
+		}
+		m.DstIP = t.PinnedIP
+		m.DNSMode = C.DNSHosts
+		return m.Pure()
+	}
+	return m
 }
 
 // API and CDN subdomains answer the root path with a 403 that says nothing about the node.
