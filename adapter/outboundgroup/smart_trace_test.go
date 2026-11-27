@@ -91,7 +91,7 @@ func TestSmartTraceDialAndAvoidEvents(t *testing.T) {
 	}
 	proxy := &stubProxy{name: "p"}
 	s := newResponseSmart(t, proxy)
-	m := &C.Metadata{Host: "trace.example.com", SmartTarget: "trace.example.com", WildcardTarget: "trace.example.com"}
+	m := &C.Metadata{Host: "trace.example.com", SmartTarget: "trace.example.com"}
 	s.applyNodeAnswer(m, proxy, smart.Verdict{Action: smart.VerdictRecord, TTL: time.Minute})
 	if data := s.trace.take(); data.avoid != 1 {
 		t.Fatalf("avoid=%d", data.avoid)

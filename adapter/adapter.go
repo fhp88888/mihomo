@@ -17,7 +17,6 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
-	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -333,7 +332,7 @@ func urlToMetadata(rawURL string) (addr C.Metadata, err error) {
 }
 
 func (p *Proxy) StatusTest(ctx context.Context, rawURL string) (status uint16, ok bool, err error) {
-	resp, transport, err := p.statusRequest(ctx, rawURL, nil, nil)
+	resp, transport, err := p.statusRequest(ctx, rawURL, nil, nil, netip.Addr{})
 	if transport != nil {
 		defer transport.CloseIdleConnections()
 	}
@@ -370,7 +369,7 @@ func (p *Proxy) StatusTest(ctx context.Context, rawURL string) (status uint16, o
 
 // StatusProbe fetches rawURL through the proxy for the smart group's answer checks and,
 // unlike StatusTest, leaves cross-host redirects unfollowed for the caller to classify.
-func (p *Proxy) StatusProbe(ctx context.Context, rawURL string) (*smart.ProbeResult, error) {
+func (p *Proxy) StatusProbe(ctx context.Context, rawURL string, pinnedIP netip.Addr) (*smart.ProbeResult, error) {
 	header := http.Header{}
 	header.Set("Accept-Encoding", "identity")
 
@@ -382,7 +381,7 @@ func (p *Proxy) StatusProbe(ctx context.Context, rawURL string) (*smart.ProbeRes
 		return nil
 	}
 
-	resp, transport, err := p.statusRequest(ctx, rawURL, header, checkRedirect)
+	resp, transport, err := p.statusRequest(ctx, rawURL, header, checkRedirect, pinnedIP)
 	if transport != nil {
 		defer transport.CloseIdleConnections()
 	}
@@ -415,13 +414,13 @@ func readBodySnippet(body io.Reader, limit int, wait time.Duration) []byte {
 
 // ExitProbe asks the trace endpoints through this node where its traffic lands, trying
 // the fallbacks until one answers; the address serves the ASN lookup and is never returned.
-func (p *Proxy) ExitProbe(ctx context.Context, wantASN bool) (*smart.ExitProbeResult, error) {
+func (p *Proxy) ExitProbe(ctx context.Context) (*smart.ExitProbeResult, error) {
 	var lastErr error
 	for _, rawURL := range smart.ExitTraceURLs {
 		if ctx.Err() != nil {
 			break
 		}
-		result, err := p.exitProbe(ctx, rawURL, wantASN, false)
+		result, err := p.exitProbe(ctx, rawURL, false)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", rawURL, err)
 			continue
@@ -434,12 +433,12 @@ func (p *Proxy) ExitProbe(ctx context.Context, wantASN bool) (*smart.ExitProbeRe
 	return nil, lastErr
 }
 
-func (p *Proxy) TargetExitProbe(ctx context.Context, host string, wantASN bool) (*smart.ExitProbeResult, error) {
+func (p *Proxy) TargetExitProbe(ctx context.Context, host string) (*smart.ExitProbeResult, error) {
 	target := url.URL{Scheme: "https", Host: host, Path: "/cdn-cgi/trace"}
-	return p.exitProbe(ctx, target.String(), wantASN, true)
+	return p.exitProbe(ctx, target.String(), true)
 }
 
-func (p *Proxy) exitProbe(ctx context.Context, rawURL string, wantASN, targetTrace bool) (*smart.ExitProbeResult, error) {
+func (p *Proxy) exitProbe(ctx context.Context, rawURL string, targetTrace bool) (*smart.ExitProbeResult, error) {
 	header := http.Header{}
 	header.Set("Accept-Encoding", "identity")
 
@@ -450,7 +449,7 @@ func (p *Proxy) exitProbe(ctx context.Context, rawURL string, wantASN, targetTra
 		return nil
 	}
 
-	resp, transport, err := p.statusRequest(ctx, rawURL, header, checkRedirect)
+	resp, transport, err := p.statusRequest(ctx, rawURL, header, checkRedirect, netip.Addr{})
 	if transport != nil {
 		defer transport.CloseIdleConnections()
 	}
@@ -481,13 +480,6 @@ func (p *Proxy) exitProbe(ctx context.Context, rawURL string, wantASN, targetTra
 	if ip.IsValid() {
 		result.Key = smart.ExitKey(ip)
 	}
-	if wantASN && ip.IsValid() {
-		// ASNInstance stops the process without a loadable database, so Verify guards it
-		if path := C.Path.ASN(); path != "" && mmdb.Verify(path) {
-			asn, _ := mmdb.ASNInstance().LookupASN(ip.AsSlice())
-			result.ASN = asn
-		}
-	}
 	return result, nil
 }
 
@@ -507,7 +499,7 @@ func sameHostPort(a, b *url.URL) bool {
 // statusRequest sends a GET through the proxy with a browser preset; the transport it
 // returns (nil when the request could not be built) holds connections the caller must close.
 // extraHeader overrides preset headers; checkRedirect runs after the 3-redirect limit.
-func (p *Proxy) statusRequest(ctx context.Context, rawURL string, extraHeader http.Header, checkRedirect func(req *http.Request, via []*http.Request) error) (*http.Response, *http.Transport, error) {
+func (p *Proxy) statusRequest(ctx context.Context, rawURL string, extraHeader http.Header, checkRedirect func(req *http.Request, via []*http.Request) error, pinnedIP netip.Addr) (*http.Response, *http.Transport, error) {
 	if _, err := urlToMetadata(rawURL); err != nil {
 		return nil, nil, err
 	}
@@ -523,12 +515,16 @@ func (p *Proxy) statusRequest(ctx context.Context, rawURL string, extraHeader ht
 		return nil, nil, fmt.Errorf("failed to get TLS fingerprint: %s", preset.FingerprintName)
 	}
 
-	// Resolve the target per hop instead of pinning the one from rawURL: redirects
-	// may point at another host, and every hop has to be dialed through the proxy.
+	// Build the dial address separately from the HTTP authority and TLS name.
+	// Pinned status probes only follow redirects to the same host and port.
 	dialProxy := func(dialCtx context.Context, targetAddr string) (net.Conn, error) {
 		var metadata C.Metadata
 		if err := metadata.SetRemoteAddress(targetAddr); err != nil {
 			return nil, err
+		}
+		if pinnedIP.IsValid() {
+			metadata.Host = ""
+			metadata.DstIP = pinnedIP
 		}
 		return p.DialContext(dialCtx, &metadata)
 	}

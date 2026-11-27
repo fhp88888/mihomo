@@ -146,7 +146,7 @@ func (rt *RouteTable) CurrentDoubt(key, domain string, now time.Time) Doubt {
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
 	if row := rt.rows[key]; row != nil {
-		if dc := row.domainTable[domain]; dc != nil {
+		if dc := row.domain(domain); dc != nil {
 			return doubtFor(dc, now)
 		}
 	}
@@ -159,7 +159,7 @@ func (rt *RouteTable) ClaimDoubtTrial(key, domain, best string, now time.Time) u
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if row := rt.rows[key]; row != nil {
-		if dc := row.domainTable[domain]; dc != nil && dc.tcpBestProxy == best && doubtFor(dc, now).Active() && !now.Before(dc.doubtLeaseUntil) && !now.Before(dc.doubtNextTrial) {
+		if dc := row.domain(domain); dc != nil && dc.tcpBestProxy == best && doubtFor(dc, now).Active() && !now.Before(dc.doubtLeaseUntil) && !now.Before(dc.doubtNextTrial) {
 			dc.doubtLeaseUntil = now.Add(30 * time.Second)
 			dc.doubtNextTrial = now.Add(5 * time.Second)
 			dc.doubtTrial++
@@ -173,7 +173,7 @@ func (rt *RouteTable) FinishDoubtTrial(key, domain string, generation, trial uin
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if row := rt.rows[key]; row != nil {
-		if dc := row.domainTable[domain]; dc != nil && dc.bestGeneration == generation && dc.doubtTrial == trial {
+		if dc := row.domain(domain); dc != nil && dc.bestGeneration == generation && dc.doubtTrial == trial {
 			dc.doubtLeaseUntil = time.Time{}
 		}
 	}
@@ -183,7 +183,7 @@ func (rt *RouteTable) PromoteDoubtBest(key, domain, incumbent, challenger string
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if row := rt.rows[key]; row != nil {
-		if dc := row.domainTable[domain]; dc != nil && dc.bestGeneration == generation && dc.tcpBestProxy == incumbent {
+		if dc := row.domain(domain); dc != nil && dc.bestGeneration == generation && dc.tcpBestProxy == incumbent {
 			rt.setDomainState(key, domain, challenger, true, true, true)
 			if download {
 				dc.downloadPreferredUntil = time.Now().Add(5 * time.Minute)
@@ -200,7 +200,7 @@ func (rt *RouteTable) DownloadBestToRetain(key, domain string, now time.Time) st
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
 	if row := rt.rows[key]; row != nil {
-		if dc := row.domainTable[domain]; dc != nil && downloadPreferenceActive(dc, now) {
+		if dc := row.domain(domain); dc != nil && downloadPreferenceActive(dc, now) {
 			return dc.tcpBestProxy
 		}
 	}
@@ -213,7 +213,7 @@ func (rt *RouteTable) AllowTTFBPromotion(key, domain, candidate string, now time
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
 	if row := rt.rows[key]; row != nil {
-		if dc := row.domainTable[domain]; dc != nil && downloadPreferenceActive(dc, now) {
+		if dc := row.domain(domain); dc != nil && downloadPreferenceActive(dc, now) {
 			best, c := dc.proxies[dc.tcpBestProxy], dc.proxies[candidate]
 			return best != nil && c != nil && best.downloadDoubt != nil && c.downloadDoubt != nil && c.downloadDoubt.samples >= 3 && now.Sub(c.downloadDoubt.last) < 30*time.Second && c.downloadDoubt.recent >= best.downloadDoubt.recent*.8
 		}

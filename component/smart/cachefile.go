@@ -2,6 +2,7 @@ package smart
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math/rand"
 	"sort"
@@ -518,4 +519,71 @@ func (s *Store) LoadRouteRows(config, group string) (map[string][]byte, error) {
 		result[key] = bytes.Clone(data)
 	})
 	return result, err
+}
+
+// SaveRouteTree writes a complete set of routing changes in one bbolt transaction.
+// The catalog and per-domain proxy lists are the authoritative live sets.
+func (s *Store) SaveRouteTree(config, group string, change RoutePersistence) error {
+	ops := make([]StoreOperation, 0, len(change.Cells)+len(change.Rows)+1)
+	appendValue := func(kind int, key string, value any) error {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		ops = append(ops, StoreOperation{Type: kind, Group: group, Config: config, Target: key, Data: data})
+		return nil
+	}
+	for key, cell := range change.Cells {
+		if err := appendValue(OpSaveRoute, key, cell); err != nil {
+			return err
+		}
+	}
+	for key, row := range change.Rows {
+		if err := appendValue(OpSaveRouteMeta, key, row); err != nil {
+			return err
+		}
+	}
+	if change.Catalog != nil {
+		if err := appendValue(OpSaveRouteMeta, RouteTableMetaKey, change.Catalog); err != nil {
+			return err
+		}
+	}
+	return s.BatchSave(ops)
+}
+
+// RestoreRouteTree reads only catalogued roots and leaves in the same DB view.
+func (s *Store) RestoreRouteTree(config, group string, rt *RouteTable) error {
+	if db == nil {
+		return errors.New("DB Cache file load failed")
+	}
+	return db.View(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket(bucketSmartStats)
+		if bucket == nil {
+			return nil
+		}
+		read := func(kind, key string, value any) bool {
+			data := bucket.Get([]byte(FormatDBKey(kind, config, group, key)))
+			return len(data) > 0 && json.Unmarshal(data, value) == nil
+		}
+		var catalog PersistedTable
+		if !read(KeyTypeRouteMeta, RouteTableMetaKey, &catalog) {
+			return nil
+		}
+		for _, root := range catalog.Rows {
+			var row PersistedRow
+			if !read(KeyTypeRouteMeta, root, &row) {
+				continue
+			}
+			rt.RestoreRowMeta(root, row)
+			for host, domain := range row.Domains {
+				for _, node := range domain.Proxies {
+					var cell PersistedCell
+					if read(KeyTypeRoute, root+"/"+host+"/"+node, &cell) {
+						rt.RestoreRow(root, host, node, cell)
+					}
+				}
+			}
+		}
+		return nil
+	})
 }

@@ -46,10 +46,7 @@ func (s *Smart) disableDoubtNode(metadata *C.Metadata, node string) {
 	if s.store == nil {
 		return
 	}
-	m := metadata.Clone()
-	m.WildcardTarget = routeDomain(m)
-	m.SmartTarget = m.WildcardTarget
-	s.markNodeFailure(m, node, true, true, blockCodeAnswer, 5*time.Minute)
+	s.markNodeFailure(metadata, node, true, blockCodeAnswer, 5*time.Minute)
 }
 
 func (s *Smart) nodeBlocked(domain, node string) bool {
