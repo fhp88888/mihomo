@@ -916,13 +916,17 @@ func (rt *RouteTable) FreshSimilarTTFBPrior(key, domain, proxy string, cutoff ti
 	return rt.similarTTFBPriorLocked(key, domain, proxy, cutoff)
 }
 
-// FreshCurrentTTFBPrior requires this route's own recent observation.
-func (rt *RouteTable) FreshCurrentTTFBPrior(key, domain, proxy string, cutoff time.Time) (TTFBPrior, bool) {
+// CurrentTTFBPrior returns this bucket's own TTFB estimate and jitter.
+func (rt *RouteTable) CurrentTTFBPrior(key, domain, proxy string) (TTFBPrior, bool) {
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
+	return rt.currentTTFBPriorLocked(key, domain, proxy)
+}
+
+func (rt *RouteTable) currentTTFBPriorLocked(key, domain, proxy string) (TTFBPrior, bool) {
 	if row := rt.rows[key]; row != nil {
 		if dc := row.domain(domain); dc != nil {
-			if cell := dc.proxies[proxy]; cell != nil && cell.HasTTFBSample && !cell.ttfbObservedAt.Before(cutoff) {
+			if cell := dc.proxies[proxy]; cell != nil && cell.HasTTFBSample {
 				jitter := cell.Jitter
 				if !cell.HasJitterSample {
 					jitter = float64(cell.TTFB) * .15
@@ -1118,16 +1122,8 @@ func (rt *RouteTable) ExplorationRisk(domain, challenger string) (ExplorationRis
 func (rt *RouteTable) ProxyTTFBPrior(key, domain, proxy string) (TTFBPrior, bool) {
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	if row, ok := rt.rows[key]; ok {
-		if dc := row.domain(domain); dc != nil {
-			if cell, ok := dc.proxies[proxy]; ok && cell.HasTTFBSample {
-				stddev := cell.Jitter
-				if !cell.HasJitterSample {
-					stddev = float64(cell.TTFB) * 0.15
-				}
-				return TTFBPrior{Mean: float64(cell.TTFB), StdDev: stddev, Samples: 1}, true
-			}
-		}
+	if prior, ok := rt.currentTTFBPriorLocked(key, domain, proxy); ok {
+		return prior, true
 	}
 
 	return rt.similarTTFBPriorLocked(key, domain, proxy, time.Time{})

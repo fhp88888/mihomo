@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"strings"
 	"sync"
@@ -723,12 +722,6 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	var firstReadObserved atomic.Bool
 	var firstWriteElapsed atomic.Int64
 	var closing atomic.Bool
-	// Capture the related-domain prediction before receiving this connection's
-	// feedback; later peer observations must not rewrite its predicted value.
-	priorPrediction, priorOK := s.routeTable.FreshSimilarTTFBPrior(key, domain, proxy.Name(), time.Now().Add(-priorEvidenceAge))
-	priorBest, _ := s.routeTable.GetBestProxy(key, domain)
-	priorContextOK := s.priorContextMatches(key, domain, priorBest, time.Now())
-
 	needsHandshake := N.NeedHandshake(c)
 	c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 		if err == nil {
@@ -777,13 +770,6 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			return
 		}
 		baseline, baselineOK := s.explorationBaseline(key, domain, incumbent, challenger)
-		if sampled && priorOK {
-			if priorContextOK {
-				s.priorModel.record(domain, proxy.Name(), priorPrediction.Mean, float64(ttfb), time.Now())
-			} else {
-				log.Debugln("[SmartPrior] validation target=%s proxy=%s predicted=%.0fms actual=%dms error=%.0fms accepted=false", domain, proxy.Name(), priorPrediction.Mean, ttfb, math.Abs(float64(ttfb)-priorPrediction.Mean))
-			}
-		}
 		if sampled {
 			if exploration {
 				s.routeTable.UpdateExplorationTTFB(key, domain, proxy.Name(), ttfb)

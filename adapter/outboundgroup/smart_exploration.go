@@ -117,7 +117,7 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 		}
 	}
 	if len(untried) > 0 {
-		return s.orderByReliablePrior(st, key, domain, best, untried, true, time.Now())
+		return s.orderByPrior(st, key, domain, best, untried, time.Now())
 	}
 	if !cold {
 		if ranked := s.rankCandidates(key, domain, tested, nil); len(ranked) > 0 {

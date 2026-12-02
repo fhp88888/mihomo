@@ -71,7 +71,6 @@ type Smart struct {
 	doubtTrials       []time.Time // group-wide business exploration budget
 	lossSampler       tcpstats.LossSampler
 	failureTracker    smartFailureTracker
-	priorModel        smartPriorModel
 	trace             smartTraceWindow
 }
 
