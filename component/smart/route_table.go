@@ -251,7 +251,6 @@ func (rt *RouteTable) ShouldExplore(key, domain string, every uint64) bool {
 type proxyCell struct {
 	ttfbDoubt             *qualityDoubt
 	downloadDoubt         *qualityDoubt
-	ttfbObservedAt        time.Time // runtime freshness; not restored from persisted observations
 	Name                  string
 	UseCount              int64
 	FailedCount           float64
@@ -906,39 +905,10 @@ func (rt *RouteTable) SimilarFailedCount(key, domain, proxy string) float64 {
 func (rt *RouteTable) SimilarTTFBPrior(key, domain, proxy string) (TTFBPrior, bool) {
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	return rt.similarTTFBPriorLocked(key, domain, proxy, time.Time{})
+	return rt.similarTTFBPriorLocked(key, domain, proxy)
 }
 
-// FreshSimilarTTFBPrior excludes expired observations. Restored cells have no runtime observation timestamp.
-func (rt *RouteTable) FreshSimilarTTFBPrior(key, domain, proxy string, cutoff time.Time) (TTFBPrior, bool) {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	return rt.similarTTFBPriorLocked(key, domain, proxy, cutoff)
-}
-
-// CurrentTTFBPrior returns this bucket's own TTFB estimate and jitter.
-func (rt *RouteTable) CurrentTTFBPrior(key, domain, proxy string) (TTFBPrior, bool) {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	return rt.currentTTFBPriorLocked(key, domain, proxy)
-}
-
-func (rt *RouteTable) currentTTFBPriorLocked(key, domain, proxy string) (TTFBPrior, bool) {
-	if row := rt.rows[key]; row != nil {
-		if dc := row.domain(domain); dc != nil {
-			if cell := dc.proxies[proxy]; cell != nil && cell.HasTTFBSample {
-				jitter := cell.Jitter
-				if !cell.HasJitterSample {
-					jitter = float64(cell.TTFB) * .15
-				}
-				return TTFBPrior{Mean: float64(cell.TTFB), StdDev: jitter, Samples: 1}, true
-			}
-		}
-	}
-	return TTFBPrior{}, false
-}
-
-func (rt *RouteTable) similarTTFBPriorLocked(key, domain, proxy string, cutoff time.Time) (TTFBPrior, bool) {
+func (rt *RouteTable) similarTTFBPriorLocked(key, domain, proxy string) (TTFBPrior, bool) {
 	row := rt.rows[key]
 	if row == nil {
 		return TTFBPrior{}, false
@@ -950,7 +920,7 @@ func (rt *RouteTable) similarTTFBPriorLocked(key, domain, proxy string, cutoff t
 	current := row.domain(domain)
 	for _, dc := range row.nearby(domain) {
 		cell := dc.proxies[proxy]
-		if cell == nil || !cell.HasTTFBSample || (!cutoff.IsZero() && cell.ttfbObservedAt.Before(cutoff)) {
+		if cell == nil || !cell.HasTTFBSample {
 			continue
 		}
 		if weight := similarDomainWeight(domain, dc.domainName, current, dc); weight > 0 {
@@ -1122,11 +1092,19 @@ func (rt *RouteTable) ExplorationRisk(domain, challenger string) (ExplorationRis
 func (rt *RouteTable) ProxyTTFBPrior(key, domain, proxy string) (TTFBPrior, bool) {
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	if prior, ok := rt.currentTTFBPriorLocked(key, domain, proxy); ok {
-		return prior, true
+	if row := rt.rows[key]; row != nil {
+		if dc := row.domain(domain); dc != nil {
+			if cell := dc.proxies[proxy]; cell != nil && cell.HasTTFBSample {
+				jitter := cell.Jitter
+				if !cell.HasJitterSample {
+					jitter = float64(cell.TTFB) * .15
+				}
+				return TTFBPrior{Mean: float64(cell.TTFB), StdDev: jitter, Samples: 1}, true
+			}
+		}
 	}
 
-	return rt.similarTTFBPriorLocked(key, domain, proxy, time.Time{})
+	return rt.similarTTFBPriorLocked(key, domain, proxy)
 }
 
 // UpdateTTFB updates the EMA time-to-first-byte for a (key, domain, proxy)
@@ -1153,7 +1131,6 @@ func (rt *RouteTable) updateTTFB(key, domain, proxy string, ttfb int64, explorat
 	oldTTFB := cell.TTFB
 	cell.TTFB = int64(applyObservationEMA(float64(cell.TTFB), float64(ttfb), cell.HasTTFBSample, exploration))
 	cell.HasTTFBSample = true
-	cell.ttfbObservedAt = time.Now()
 
 	// Jitter = EMA of |sample - previous TTFB EMA|. On the first TTFB
 	// sample there is no baseline yet (oldTTFB is 0), so skip the jitter update.

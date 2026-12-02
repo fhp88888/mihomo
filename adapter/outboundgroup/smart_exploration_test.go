@@ -34,6 +34,26 @@ func TestBusinessExplorationCandidateRequiresCostAndOriginalPrior(t *testing.T) 
 		t.Fatal("inflight or expensive candidate selected")
 	}
 }
+func TestBusinessExplorationChoosesFastestEligibleUntriedURLTest(t *testing.T) {
+	s := businessExplorationTestSmart()
+	defer s.raceCoordinator.Close()
+	const key, domain, best = "example.com", "www.example.com", "best"
+	s.routeTable.UpdateTTFB(key, domain, best, 400)
+	s.routeTable.UpdateTTFB(key, "cdn.example.com", "promising", 180)
+	s.routeTable.UpdateTTFB(key, "cdn.example.com", "risky", 3000)
+	ps := []C.Proxy{
+		&stubProxy{name: "promising", delay: 35},
+		&stubProxy{name: "cheap", delay: 20},
+		&stubProxy{name: "risky", delay: 10},
+	}
+	for _, cold := range []bool{true, false} {
+		p := s.selectBusinessChallenger(&businessExplorationState{}, key, domain, best, ps, cold)
+		if p == nil || p.Name() != "cheap" {
+			t.Fatalf("cold=%t: got %v, want the lowest URL-test delay among eligible candidates", cold, p)
+		}
+	}
+}
+
 func TestBusinessExplorationEarlyTwoDistinctTrialsWithoutExtraDials(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()

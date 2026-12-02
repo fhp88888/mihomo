@@ -71,9 +71,8 @@ func explorationCostAllowed(delay uint16, best smart.TTFBPrior, hasBest bool) bo
 	return delay != 65535 && float64(delay) < best.Mean
 }
 
-// Caller holds explorationMu. Both the URL-test lower-bound gate and original prior veto
-// are mandatory. Mature rolls may re-evaluate measured nodes once no new
-// candidate remains; cold-start opportunities always use distinct new nodes.
+// Caller holds explorationMu. Choose the fastest eligible untried node by URL-test.
+// Mature rolls may re-evaluate measured nodes once no new candidate remains.
 func (s *Smart) selectBusinessChallenger(st *businessExplorationState, key, domain, best string, ps []C.Proxy, cold bool) C.Proxy {
 	return s.selectBusinessChallengerWithCooldown(st, key, domain, best, ps, cold, false)
 }
@@ -92,7 +91,7 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 	})
 	bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
 	tested := []C.Proxy{}
-	untried := []C.Proxy{}
+	var untried C.Proxy
 	for _, p := range ordered {
 		name := p.Name()
 		if doubt {
@@ -109,15 +108,16 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 		if !costOK || !priorOK {
 			continue
 		}
-		if !st.tried[name] && !s.routeTable.ProxyHasTTFBSample(key, domain, name) {
-			untried = append(untried, p)
+		hasTTFB := s.routeTable.ProxyHasTTFBSample(key, domain, name)
+		if untried == nil && !st.tried[name] && !hasTTFB {
+			untried = p
 		}
-		if !cold && s.routeTable.ProxyHasTTFBSample(key, domain, name) {
+		if !cold && hasTTFB {
 			tested = append(tested, p)
 		}
 	}
-	if len(untried) > 0 {
-		return s.orderByPrior(st, key, domain, best, untried, time.Now())
+	if untried != nil {
+		return untried
 	}
 	if !cold {
 		if ranked := s.rankCandidates(key, domain, tested, nil); len(ranked) > 0 {
