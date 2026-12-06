@@ -32,14 +32,13 @@ type ProxyAggregation struct {
 // contribution.  Cells without any sample are skipped entirely — they have no
 // data to contribute and would otherwise drag the means toward zero.
 //
-// The result is both returned and pushed back into rt.proxyAttrs, where it
-// backs discovery ordering (exploreOrder) and the REST aggregation snapshot.
+// The result backs the REST aggregation snapshot only; it never feeds routing.
 // The per-proxy Score uses the same calculateScore formula as per-target
 // cells — this data IS the proxy-wise view, so blending it with itself would
 // be a self-reference.
 func (rt *RouteTable) AggregateByProxy() ProxyAggregation {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
 
 	// name -> accumulator
 	type agg struct {
@@ -140,13 +139,6 @@ func (rt *RouteTable) AggregateByProxy() ProxyAggregation {
 		Count:     len(proxies),
 		Proxies:   proxies,
 	}
-
-	// Push back so the proxy-wise score component reflects this aggregation.
-	attrs := make(map[string]ProxyAttributes, len(proxies))
-	for i := range proxies {
-		attrs[proxies[i].Name] = proxies[i].Attributes
-	}
-	rt.proxyAttrs = attrs
 
 	return result
 }

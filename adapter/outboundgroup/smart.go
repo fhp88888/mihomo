@@ -141,10 +141,6 @@ func (s *Smart) restoreRouteTable(rt *smart.RouteTable, configName string) {
 	}
 }
 
-func (s *Smart) GetConfigFilename() string {
-	return s.configName
-}
-
 func (s *Smart) InitSmart() {
 	s.store = cachefile.GetSmartStore()
 	s.ctx, s.cancel = context.WithCancel(context.Background())

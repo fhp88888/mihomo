@@ -106,28 +106,10 @@ func (s *Smart) routeWithBusinessExploration(ctx context.Context, m *C.Metadata,
 	call, trials, roll, phase := decision.call, decision.trials, decision.roll, decision.phase
 	if challenger == nil {
 		log.Debugln("[SmartExplore] decision target=%s call=%d phase=normal cold_trials=%d roll=%t", domain, call, trials, roll)
-		if initial != nil {
-			conn, err := s.dialBusinessRoute(ctx, m, key, domain, initial, capturedBest, false)
-			release := s.explorationRelease(st, initial.Name())
-			if err == nil {
-				return &explorationReservationConn{Conn: conn, release: release}, nil
-			}
-			release()
-			if ctx.Err() != nil || tunnel.ShouldStopRetry(err) {
-				return nil, err
-			}
-			remaining := []C.Proxy{}
-			for _, p := range healthy {
-				if p.Name() != initial.Name() {
-					remaining = append(remaining, p)
-				}
-			}
-			if len(remaining) == 0 {
-				return nil, err
-			}
-			return s.routeWithoutExploration(ctx, m, key, domain, remaining)
+		if initial == nil {
+			return s.routeWithoutExploration(ctx, m, key, domain, healthy)
 		}
-		return s.routeWithoutExploration(ctx, m, key, domain, healthy)
+		return s.dialReservedOrFallback(ctx, m, key, domain, healthy, initial, capturedBest, false, s.explorationRelease(st, initial.Name()))
 	}
 	log.Debugln("[SmartExplore] decision target=%s call=%d phase=%s proxy=%s incumbent=%s cold_trials=%d roll=%t", domain, call, phase, challenger.Name(), best, trials, roll)
 	releaseReservation := s.explorationRelease(st, challenger.Name())
@@ -137,31 +119,38 @@ func (s *Smart) routeWithBusinessExploration(ctx context.Context, m *C.Metadata,
 			s.routeTable.FinishDoubtTrial(key, domain, decision.doubt.Generation, decision.doubtTrial)
 		}
 	}
-	conn, err := s.dialBusinessRoute(ctx, m, key, domain, challenger, best, true)
-	if err != nil {
-		release()
-		if ctx.Err() != nil || tunnel.ShouldStopRetry(err) {
-			return nil, err
-		}
-		remaining := []C.Proxy{}
-		for _, p := range healthy {
-			if p.Name() != challenger.Name() {
-				remaining = append(remaining, p)
-			}
-		}
-		if len(remaining) == 0 {
-			return nil, err
-		}
-		return s.routeWithoutExploration(ctx, m, key, domain, remaining)
+	return s.dialReservedOrFallback(ctx, m, key, domain, healthy, challenger, best, true, release)
+}
+
+// dialReservedOrFallback dials a reserved planner choice. On failure it
+// releases the reservation and falls back to the normal route over the other
+// healthy proxies.
+func (s *Smart) dialReservedOrFallback(ctx context.Context, m *C.Metadata, key, domain string, healthy []C.Proxy, p C.Proxy, incumbent string, trial bool, release func()) (C.Conn, error) {
+	conn, err := s.dialBusinessRoute(ctx, m, key, domain, p, incumbent, trial)
+	if err == nil {
+		return &explorationReservationConn{Conn: conn, release: release}, nil
 	}
-	return &explorationReservationConn{Conn: conn, release: release}, nil
+	release()
+	if ctx.Err() != nil || tunnel.ShouldStopRetry(err) {
+		return nil, err
+	}
+	remaining := make([]C.Proxy, 0, len(healthy))
+	for _, other := range healthy {
+		if other.Name() != p.Name() {
+			remaining = append(remaining, other)
+		}
+	}
+	if len(remaining) == 0 {
+		return nil, err
+	}
+	return s.routeWithoutExploration(ctx, m, key, domain, remaining)
 }
 
 func (s *Smart) routeWithoutExploration(ctx context.Context, m *C.Metadata, key, domain string, ps []C.Proxy) (C.Conn, error) {
-	previous, _ := s.routeTable.GetBestProxy(key, domain)
-	if best, ok := s.routeTable.GetBestProxy(key, domain); ok {
+	previous, hasBest := s.routeTable.GetBestProxy(key, domain)
+	if hasBest {
 		for _, p := range ps {
-			if p.Name() == best && p.AliveForTestUrl(s.testUrl) {
+			if p.Name() == previous && p.AliveForTestUrl(s.testUrl) {
 				c, e := s.serialTcpConn(ctx, m, key, domain, ps)
 				if c != nil || e != nil {
 					return c, e
@@ -617,10 +606,8 @@ func (s *Smart) dialBusinessRoute(ctx context.Context, m *C.Metadata, key, domai
 	s.routeTable.IncrementUseCount(key, domain, p.Name())
 	if !trial || incumbent == "" {
 		s.routeTable.PromoteTCPBestAfterFallback(key, domain, incumbent, p.Name())
-		s.routeTable.SetTCPProbedPreserveEvaluation(key, domain)
-	} else {
-		s.routeTable.SetTCPProbedPreserveEvaluation(key, domain)
 	}
+	s.routeTable.SetTCPProbedPreserveEvaluation(key, domain)
 	if trial {
 		return s.wrapTCPConnWithExploration(conn, p, m, latency, incumbent, p.Name(), false), nil
 	}
@@ -640,13 +627,7 @@ func orderByNames(ps []C.Proxy, names []string) []C.Proxy {
 	for _, p := range ps {
 		byName[p.Name()] = p
 	}
-	out := make([]C.Proxy, 0, len(names))
-	for _, name := range names {
-		if p, ok := byName[name]; ok {
-			out = append(out, p)
-		}
-	}
-	return out
+	return orderByNamesFrom(names, byName)
 }
 
 // lastDelayOf returns a health-check latency lookup over proxies, returning

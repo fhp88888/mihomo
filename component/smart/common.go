@@ -2,16 +2,12 @@ package smart
 
 import (
 	"errors"
-	"math"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/metacubex/bbolt"
 	"github.com/metacubex/mihomo/common/atomic"
-	"github.com/metacubex/mihomo/common/cmd"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -33,26 +29,13 @@ const (
 	KeyTypeHostFailures = "failures"
 	KeyTypeRoute        = "route"
 	KeyTypeRouteMeta    = "route_meta"
-
-	WeightTypeTCP    = "tcp"
-	WeightTypeUDP    = "udp"
-	WeightTypeTCPASN = "tcp_asn"
-	WeightTypeUDPASN = "udp_asn"
 )
 
 const (
-	DefaultMinSampleCount = 2
-
-	MaxTargetsLimit     = 5000
 	MinTargetsLimit     = 500
-	MaxBatchThreshLimit = 300
 	MinBatchThreshLimit = 50
 
-	RecordExpiredTime = 7 * 24 * time.Hour
-
 	HostFailureNodeTTL = 24 * time.Hour
-
-	AllowedWeight = 0.4
 
 	RankMostUsed   = "MostUsed"
 	RankOccasional = "OccasionalUsed"
@@ -70,46 +53,9 @@ var (
 	globalCacheParams struct {
 		BatchSaveThreshold int
 		MaxTargets         int
-		LastMemoryUsage    float64
 		mutex              sync.RWMutex
 	}
 )
-
-var CdnASNs = map[string]bool{
-	"13335":  true, // Cloudflare
-	"12222":  true, // Akamai
-	"16625":  true, // Akamai
-	"20940":  true, // Akamai
-	"31110":  true, // Akamai
-	"35994":  true, // Akamai
-	"54113":  true, // Fastly
-	"22822":  true, // Limelight Networks
-	"15133":  true, // EdgeCast (Verizon)
-	"19551":  true, // Incapsula (Imperva)
-	"20446":  true, // StackPath / Bunny
-	"60068":  true, // CDN77
-	"16509":  true, // Amazon CloudFront
-	"36408":  true, // CDNetworks
-	"4809":   true, // ChinaCache
-	"199524": true, // Gcore
-	"212238": true, // BelugaCDN
-	"55933":  true, // QUANTIL
-	"43260":  true, // Medianova
-	"43317":  true, // CDNvideo
-	"43996":  true, // CDNsun
-	"52320":  true, // GlobeNet
-	"396982": true, // Leaseweb CDN
-	"16276":  true, // OVH CDN
-	"30081":  true, // CacheFly
-	"12389":  true, // Zenlayer (跨境CDN)
-	"37888":  true, // Alibaba CDN
-	"45090":  true, // Tencent CDN
-	"174":    true, // Cogent Communications (CDN)
-	"3356":   true, // Level 3 Communications (CDN)
-	"3209":   true, // Vodafone (CDN服务)
-	"14061":  true, // DigitalOcean
-	"8452":   true, // Infospace
-}
 
 type (
 	Store struct {
@@ -175,34 +121,6 @@ func formatOperationKey(op *StoreOperation) string {
 	}
 }
 
-// 时间衰减
-func GetTimeDecayWithCache(lastUsedTime int64, now int64, minDecay float64) float64 {
-	fuzzyLastUsedTime := (lastUsedTime / 3600) * 3600
-
-	hoursSinceLastConn := float64(now-fuzzyLastUsedTime) / 3600.0
-	var decay float64
-
-	switch {
-	case hoursSinceLastConn <= 24:
-		// 0-24小时：保持高权重
-		decay = 1.0
-	case hoursSinceLastConn <= 72:
-		// 24-72小时：线性衰减到0.8
-		decay = 1.0 - (hoursSinceLastConn-24.0)/48.0*0.2
-	case hoursSinceLastConn <= 168: // 7天
-		// 72-168小时：线性衰减到0.5
-		decay = 0.8 - (hoursSinceLastConn-72.0)/96.0*0.3
-	case hoursSinceLastConn <= 720: // 30天
-		// 168-720小时：线性衰减到0.3
-		decay = 0.5 - (hoursSinceLastConn-168.0)/552.0*0.2
-	default:
-		decay = 0.1
-	}
-
-	decay = math.Max(minDecay, decay)
-	return decay
-}
-
 // 获取批量保存阈值
 func GetBatchSaveThreshold() int {
 	globalCacheParams.mutex.RLock()
@@ -213,76 +131,6 @@ func GetBatchSaveThreshold() int {
 	}
 
 	return globalCacheParams.BatchSaveThreshold
-}
-
-// 获取系统内存使用情况
-func GetSystemMemoryUsage() float64 {
-	var total float64 = 0.0
-	var available float64 = 0.0
-	var output string
-	var err error
-
-	// 获取总内存
-	if runtime.GOOS == "windows" {
-		output, err = cmd.ExecCmd("wmic OS get TotalVisibleMemorySize")
-		if err == nil {
-			lines := strings.Split(output, "\n")
-			if len(lines) >= 2 {
-				memStr := strings.TrimSpace(lines[1])
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					total = memKB / 1024.0
-				}
-			}
-		}
-	} else if runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		output, err = cmd.ExecCmd("grep MemTotal /proc/meminfo")
-		if err == nil {
-			parts := strings.Fields(output)
-			if len(parts) >= 2 {
-				memStr := strings.TrimSuffix(parts[1], "kB")
-				memStr = strings.TrimSpace(memStr)
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					total = memKB / 1024.0
-				}
-			}
-		}
-	}
-
-	// 获取可用内存
-	if runtime.GOOS == "windows" {
-		output, err = cmd.ExecCmd("wmic OS get FreePhysicalMemory")
-		if err == nil {
-			lines := strings.Split(output, "\n")
-			if len(lines) >= 2 {
-				memStr := strings.TrimSpace(lines[1])
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					available = memKB / 1024.0
-				}
-			}
-		}
-	} else if runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		output, err = cmd.ExecCmd("grep MemAvailable /proc/meminfo")
-		if err == nil {
-			parts := strings.Fields(output)
-			if len(parts) >= 2 {
-				memStr := strings.TrimSuffix(parts[1], "kB")
-				memStr = strings.TrimSpace(memStr)
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					available = memKB / 1024.0
-				}
-			}
-		}
-	}
-
-	if total > 0 {
-		used := total - available
-		return math.Min(used/total, 1.0)
-	}
-	return 0.5
 }
 
 func InitQueue() {
@@ -413,20 +261,6 @@ func filterQueueByGroup(group, config string) {
 	removeFromGlobalQueue(func(op StoreOperation) bool { return op.Group == group && op.Config == config })
 }
 
-func removeNodesFromQueue(group, config string, nodes []string) {
-	nodeSet := make(map[string]struct{}, len(nodes))
-	for _, n := range nodes {
-		nodeSet[n] = struct{}{}
-	}
-	removeFromGlobalQueue(func(op StoreOperation) bool {
-		if op.Group == group && op.Config == config {
-			_, found := nodeSet[op.Node]
-			return found
-		}
-		return false
-	})
-}
-
 // 按级别刷新缓存
 func (s *Store) FlushByLevel(level string, config string, group string) error {
 	if level == "" {
@@ -488,19 +322,6 @@ func (s *Store) FlushByConfig(config string) error {
 		log.Debugln("[Smart] All data for config [%s] cleared", config)
 	}
 	return err
-}
-
-func (s *Store) FlushByGroup(group, config string) error {
-	err := s.FlushByLevel("group", config, group)
-	if err == nil {
-		log.Debugln("[Smart] All data for group [%s] config [%s] cleared", group, config)
-	}
-	return err
-}
-
-// IsDBAvailable reports whether the underlying bbolt database is open.
-func (s *Store) IsDBAvailable() bool {
-	return db != nil
 }
 
 // Alpha host status cache and recovery parameters.

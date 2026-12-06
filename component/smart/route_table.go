@@ -1,7 +1,6 @@
 package smart
 
 import (
-	"fmt"
 	"math"
 	"math/rand"
 	"net/netip"
@@ -317,12 +316,7 @@ type RouteTable struct {
 	rows    map[string]*rowEntry
 	maxRows int
 	// LRU order: index 0 = least recently used
-	lruOrder []string
-	// proxyAttrs holds the per-proxy aggregation computed by AggregateByProxy.
-	// It backs discovery ordering (exploreOrder) and the REST aggregation
-	// snapshot.  It is NOT part of calculateScore, which uses only the
-	// per-target (cell) view.  A missing proxy means "no aggregation yet".
-	proxyAttrs         map[string]ProxyAttributes
+	lruOrder           []string
 	exploreCounts      map[string]uint64
 	exploreOrder       []string
 	tableDirty         bool
@@ -338,7 +332,6 @@ func NewRouteTable(maxRows int) *RouteTable {
 		rows:          make(map[string]*rowEntry),
 		maxRows:       maxRows,
 		lruOrder:      make([]string, 0, maxRows),
-		proxyAttrs:    make(map[string]ProxyAttributes),
 		exploreCounts: make(map[string]uint64),
 		exploreOrder:  make([]string, 0, MaxExploreRoutes),
 	}
@@ -457,18 +450,6 @@ func (rt *RouteTable) GetUDPBestProxyIfFresh(key, domain string, maxAge time.Dur
 	return cell.udpBestProxy, true
 }
 
-// IsTCPProbed returns whether the route key's domain has completed TCP discovery.
-func (rt *RouteTable) IsTCPProbed(key, domain string) bool {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return false
-	}
-	cell := row.domain(domain)
-	return cell != nil && cell.tcpProbed
-}
-
 // setDomainState updates a domain's routing state.  Caller holds mu.
 func (rt *RouteTable) setDomainState(key, domain, proxy string, setBest, tcpProbed, evaluated bool) {
 	row := rt.getOrCreateRow(key)
@@ -491,13 +472,6 @@ func (rt *RouteTable) setDomainState(key, domain, proxy string, setBest, tcpProb
 	row.rowDirty = true
 
 	rt.touchLRU(key)
-}
-
-// SetBestProxy sets the best proxy for a route key's domain.
-func (rt *RouteTable) SetBestProxy(key, domain, proxy string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	rt.setDomainState(key, domain, proxy, true, false, true)
 }
 
 // SetUDPBestProxy updates UDP routing state without modifying TCP best/probed.
@@ -533,12 +507,6 @@ func (rt *RouteTable) SetTCPProbedPreserveEvaluation(key, domain string) {
 	rt.setDomainState(key, domain, "", false, true, false)
 }
 
-// PromoteTCPBestIfCurrent prevents a late dial or exploration result from
-// replacing a best that changed after the request captured its incumbent.
-func (rt *RouteTable) PromoteTCPBestIfCurrent(key, domain, incumbent, challenger string) bool {
-	return rt.promoteTCPBestIfCurrent(key, domain, incumbent, challenger, false)
-}
-
 // PromoteTCPBestAfterFallback also accepts an empty best: a failed dial may
 // have cleared the incumbent before the fallback connected.
 func (rt *RouteTable) PromoteTCPBestAfterFallback(key, domain, incumbent, fallback string) bool {
@@ -567,14 +535,6 @@ func (rt *RouteTable) SetBestProxyAndTCPProbed(key, domain, proxy string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	rt.setDomainState(key, domain, proxy, true, true, true)
-}
-
-// SetBestProxyAndTCPProbedPreserveEvaluation records a successful reuse of the
-// current TCP best without extending its evaluation freshness window.
-func (rt *RouteTable) SetBestProxyAndTCPProbedPreserveEvaluation(key, domain, proxy string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	rt.setDomainState(key, domain, proxy, true, true, false)
 }
 
 // getOrCreateCell returns the proxy cell within a domain, creating it if needed.
@@ -818,28 +778,6 @@ func performanceSignatureSimilarity(a, b *domainCell) float64 {
 	return math.Max(0, math.Min(1, (correlation+1)/2))
 }
 
-func summarizeValues(values []float64, floorFraction float64) (TTFBPrior, bool) {
-	if len(values) == 0 {
-		return TTFBPrior{}, false
-	}
-	mean := 0.0
-	for _, value := range values {
-		mean += value
-	}
-	mean /= float64(len(values))
-	variance := 0.0
-	for _, value := range values {
-		delta := value - mean
-		variance += delta * delta
-	}
-	variance /= float64(len(values))
-	stddev := math.Sqrt(variance)
-	if floor := mean * floorFraction; stddev < floor {
-		stddev = floor
-	}
-	return TTFBPrior{Mean: mean, StdDev: stddev, Samples: len(values)}, true
-}
-
 // similarDomainWeight preserves the same-site structural prior and uses
 // common proxy observations only as a mild posterior correction.
 func similarDomainWeight(domain, name string, current, other *domainCell) float64 {
@@ -857,6 +795,30 @@ func similarDomainWeight(domain, name string, current, other *domainCell) float6
 	return weight
 }
 
+type weightedValue struct {
+	value, weight float64
+}
+
+// similarCells collects up to maxPriorSamples weighted values for proxy from
+// the nearest related buckets. The current bucket never contributes.
+func (r *rowEntry) similarCells(domain, proxy string, accept func(*proxyCell) bool, value func(*proxyCell) float64) []weightedValue {
+	var out []weightedValue
+	current := r.domain(domain)
+	for _, dc := range r.nearby(domain) {
+		cell := dc.proxies[proxy]
+		if cell == nil || !accept(cell) {
+			continue
+		}
+		if weight := similarDomainWeight(domain, dc.domainName, current, dc); weight > 0 {
+			out = append(out, weightedValue{value(cell), weight})
+			if len(out) == maxPriorSamples {
+				break
+			}
+		}
+	}
+	return out
+}
+
 // SimilarFailedCount averages failure penalties from up to eight nearest
 // nearby buckets under the same root. Observed zero-penalty cells
 // participate; failure-only cells need no TTFB sample. Empty placeholders and
@@ -869,23 +831,9 @@ func (rt *RouteTable) SimilarFailedCount(key, domain, proxy string) float64 {
 	if row == nil {
 		return 0
 	}
-	type neighbor struct {
-		value, weight float64
-	}
-	neighbors := make([]neighbor, 0)
-	current := row.domain(domain)
-	for _, dc := range row.nearby(domain) {
-		cell := dc.proxies[proxy]
-		if cell == nil || !(cell.hasData() || cell.UseCount > 0) {
-			continue
-		}
-		if weight := similarDomainWeight(domain, dc.domainName, current, dc); weight > 0 {
-			neighbors = append(neighbors, neighbor{cell.FailedCount, weight})
-			if len(neighbors) == maxPriorSamples {
-				break
-			}
-		}
-	}
+	neighbors := row.similarCells(domain, proxy,
+		func(cell *proxyCell) bool { return cell.hasData() || cell.UseCount > 0 },
+		func(cell *proxyCell) float64 { return cell.FailedCount })
 
 	total, sum := 0.0, 0.0
 	for _, n := range neighbors {
@@ -913,23 +861,9 @@ func (rt *RouteTable) similarTTFBPriorLocked(key, domain, proxy string) (TTFBPri
 	if row == nil {
 		return TTFBPrior{}, false
 	}
-	type neighbor struct {
-		value, weight float64
-	}
-	neighbors := make([]neighbor, 0)
-	current := row.domain(domain)
-	for _, dc := range row.nearby(domain) {
-		cell := dc.proxies[proxy]
-		if cell == nil || !cell.HasTTFBSample {
-			continue
-		}
-		if weight := similarDomainWeight(domain, dc.domainName, current, dc); weight > 0 {
-			neighbors = append(neighbors, neighbor{float64(cell.TTFB), weight})
-			if len(neighbors) == maxPriorSamples {
-				break
-			}
-		}
-	}
+	neighbors := row.similarCells(domain, proxy,
+		func(cell *proxyCell) bool { return cell.HasTTFBSample },
+		func(cell *proxyCell) float64 { return float64(cell.TTFB) })
 	if len(neighbors) == 0 {
 		return TTFBPrior{}, false
 	}
@@ -974,25 +908,6 @@ func (rt *RouteTable) RouteTTFBProxyCount(key, domain string) int {
 	return count
 }
 
-// RouteFamilyTTFBProxyCount reports distinct proxies observed across a route
-// family. It does not measure the coverage of an individual route.
-func (rt *RouteTable) RouteFamilyTTFBProxyCount(domain string) int {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	family := RouteFamily(domain)
-	seen := make(map[string]struct{})
-	if row := rt.rows[family]; row != nil {
-		for _, dc := range row.nearby(domain) {
-			for proxy, cell := range dc.proxies {
-				if cell.HasTTFBSample {
-					seen[proxy] = struct{}{}
-				}
-			}
-		}
-	}
-	return len(seen)
-}
-
 // ExpectedRouteFutureRequests estimates demand for this exact route when
 // deciding whether to accelerate its own initial exploration.
 func (rt *RouteTable) ExpectedRouteFutureRequests(key, domain string, horizon time.Duration) float64 {
@@ -1010,12 +925,7 @@ func (rt *RouteTable) ExpectedRouteFutureRequests(key, domain string, horizon ti
 	for _, cell := range dc.proxies {
 		uses += cell.UseCount
 	}
-	if uses <= 1 || dc.firstUsed == 0 {
-		return 1
-	}
-	elapsed := math.Max(time.Since(time.Unix(dc.firstUsed, 0)).Seconds(), 1)
-	estimate := float64(uses) / elapsed * horizon.Seconds()
-	return math.Max(1, math.Min(estimate, 32))
+	return expectedRequests(uses, dc.firstUsed, horizon)
 }
 
 // ExpectedFutureRequests estimates near-term demand for sibling routes from
@@ -1035,6 +945,12 @@ func (rt *RouteTable) ExpectedFutureRequests(domain string, horizon time.Duratio
 			}
 		}
 	}
+	return expectedRequests(uses, first, horizon)
+}
+
+// expectedRequests extrapolates the observed request rate since first over
+// horizon, clamped to [1, 32].
+func expectedRequests(uses, first int64, horizon time.Duration) float64 {
 	if uses <= 1 || first == 0 {
 		return 1
 	}
@@ -1419,24 +1335,9 @@ func (rt *RouteTable) RankByScore(proxies []string, urlTestDelay func(string) ui
 	return result
 }
 
-// TouchRow updates the last-used timestamp for LRU tracking.
-func (rt *RouteTable) TouchRow(key string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return
-	}
-	row.lastUsed = time.Now().Unix()
-	rt.touchLRU(key)
-}
-
 // ProxyFailedCount returns the failedCount recorded for a proxy within a
 // specific route key's domain, or 0 when the row, domain or proxy has no
-// record.  It backs discovery ordering (exploreOrder) so a proxy that has
-// only failed for this (key, domain) — and thus has no sample and is absent
-// from the UseCount-weighted proxyAttrs aggregation — is still deferred to
-// the end of the probe batch.
+// record. Exploration uses it to skip proxies that have failed on this route.
 func (rt *RouteTable) ProxyFailedCount(key, domain, proxy string) float64 {
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
@@ -1728,28 +1629,6 @@ func (rt *RouteTable) RemoveProxy(name string) {
 			}
 		}
 	}
-	delete(rt.proxyAttrs, name)
-}
-
-// SetProxyAttrs stores the per-proxy aggregation backing the proxy-wise score
-// component.  The aggregation is computed externally (AggregateByProxy) and
-// pushed back so scoring stays group-local.  Proxies that vanish from the
-// table are dropped so stale entries don't linger.
-func (rt *RouteTable) SetProxyAttrs(attrs map[string]ProxyAttributes) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	rt.proxyAttrs = attrs
-}
-
-// ProxyAttrsSnapshot returns a copy of the current per-proxy aggregation.
-func (rt *RouteTable) ProxyAttrsSnapshot() map[string]ProxyAttributes {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	snap := make(map[string]ProxyAttributes, len(rt.proxyAttrs))
-	for k, v := range rt.proxyAttrs {
-		snap[k] = v
-	}
-	return snap
 }
 
 // Len returns the current number of rows in the table.
@@ -1827,78 +1706,4 @@ func (rt *RouteTable) Snapshot(groupName string) TableSnapshot {
 		RowCount: len(rows),
 		Rows:     rows,
 	}
-}
-
-// DebugDumpRow returns a debug string of a single row's domains and, within
-// each domain, its own proxy metrics.
-func (rt *RouteTable) DebugDumpRow(key string) string {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-
-	row, ok := rt.rows[key]
-	if !ok || len(row.domains()) == 0 {
-		return fmt.Sprintf("key=%s domains=<empty>", key)
-	}
-
-	domains := row.domains()
-	domainNames := make([]string, 0, len(domains))
-	for _, dc := range domains {
-		domainNames = append(domainNames, dc.domainName)
-	}
-	sort.Strings(domainNames)
-
-	type entry struct {
-		name    string
-		latency int64
-		ttfb    int64
-		use     int64
-		fail    float64
-		loss    float64
-		jitter  float64
-		speed   float64
-		score   float64
-	}
-
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("key=%s domains=[", key))
-	for i, d := range domainNames {
-		dc := row.domain(d)
-		if i > 0 {
-			sb.WriteString(" ")
-		}
-
-		entries := make([]entry, 0, len(dc.proxies))
-		for _, cell := range dc.proxies {
-			entries = append(entries, entry{
-				name:    cell.Name,
-				latency: cell.Latency,
-				ttfb:    cell.TTFB,
-				use:     cell.UseCount,
-				fail:    cell.FailedCount,
-				loss:    cell.PkgLoss,
-				jitter:  cell.Jitter,
-				speed:   cell.Speed,
-				score:   cell.Score,
-			})
-		}
-		sort.Slice(entries, func(i, j int) bool {
-			if entries[i].latency != entries[j].latency {
-				return entries[i].latency < entries[j].latency
-			}
-			return entries[i].name < entries[j].name
-		})
-
-		var pb strings.Builder
-		for j, e := range entries {
-			if j > 0 {
-				pb.WriteString(",")
-			}
-			pb.WriteString(fmt.Sprintf("%s(lat=%d,ttfb=%d,use=%d,fail=%.1f,loss=%.3f,jit=%.1f,spd=%.0f,score=%.4f)",
-				e.name, e.latency, e.ttfb, e.use, e.fail, e.loss, e.jitter, e.speed, e.score))
-		}
-
-		sb.WriteString(fmt.Sprintf("%s(tcpBest=%s,udpBest=%s,tcpProbed=%v,proxies=[%s])", d, dc.tcpBestProxy, dc.udpBestProxy, dc.tcpProbed, pb.String()))
-	}
-	sb.WriteString("]")
-	return sb.String()
 }

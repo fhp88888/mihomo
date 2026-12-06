@@ -329,23 +329,6 @@ func (s *Smart) explorationBaseline(key, domain, incumbent, challenger string) (
 	return smart.TTFBPrior{}, false
 }
 
-// Both explicit trials and stale-route rechecks use the same regret/promotion policy.
-func (s *Smart) recordExplorationOutcome(key, domain, proxyName, incumbent, challenger string, ttfb int64, baseline smart.TTFBPrior, baselineOK bool) {
-	if !baselineOK {
-		return
-	}
-	regret := float64(ttfb) - baseline.Mean
-	s.routeTable.UpdateExplorationRegret(key, domain, challenger, regret)
-	if s.routeTable.AllowTTFBPromotion(key, domain, proxyName, time.Now()) && !s.routeTable.CurrentDoubt(key, domain, time.Now()).Download && proxyName != incumbent && float64(ttfb)+smartPromotionMinGainMs < baseline.Mean &&
-		s.routeTable.PromoteTCPBestIfCurrent(key, domain, incumbent, proxyName) {
-		log.Infoln("[Smart] promoted challenger %s for %s after TTFB improved %.0fms -> %dms",
-			proxyName, domain, baseline.Mean, ttfb)
-	}
-	candidate, _ := s.routeTable.ProxyTTFBPrior(key, domain, proxyName)
-	log.Infoln("[Smart] exploration outcome key=%s target=%s challenger=%s incumbent=%s ttfb=%dms baseline=%.0fms candidate_ema=%.0fms regret=%.0fms",
-		key, domain, challenger, incumbent, ttfb, baseline.Mean, candidate.Mean, regret)
-}
-
 // explorationReservationConn releases the in-flight node reservation on close.
 // Both initial business dials and challenger trials hold these reservations.
 type explorationReservationConn struct {

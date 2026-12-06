@@ -117,7 +117,7 @@ func TestDownloadDoubtConsumesCompletedConnections(t *testing.T) {
 	s := &Smart{routeTable: rt, sampleRate: 1}
 	m := &C.Metadata{Host: "speed.example.com"}
 	key, domain := routeKey(m), routeDomain(m)
-	rt.SetBestProxy(key, domain, "p")
+	rt.SetBestProxyAndTCPProbed(key, domain, "p")
 	for i := 0; i < 6; i++ {
 		conn := s.wrapTCPConn(&closeSpeedTestConn{}, &stubProxy{name: "p"}, m, 100)
 		tracker := statistic.NewTCPTracker(conn, statistic.DefaultManager, m, nil, 0, smartDownloadSampleBytes, false)
@@ -145,7 +145,7 @@ func TestScorePromotionWaitsForCloseAndUsesExplorationEMA(t *testing.T) {
 		s := &Smart{routeTable: rt, sampleRate: 1}
 		m := &C.Metadata{Host: "speed.example.com"}
 		key, domain := routeKey(m), routeDomain(m)
-		rt.SetBestProxy(key, domain, "a")
+		rt.SetBestProxyAndTCPProbed(key, domain, "a")
 		rt.UpdateTTFB(key, domain, "a", 100)
 		rt.UpdateSpeed(key, domain, "a", 1000000)
 		rt.UpdateTTFB(key, domain, "b", 100)

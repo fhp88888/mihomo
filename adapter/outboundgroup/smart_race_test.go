@@ -176,7 +176,7 @@ func TestRaceAndWrap_FirstSuccessCancelsLosers(t *testing.T) {
 
 	table := smart.NewRouteTable(10)
 	table.UpdateLatency(key, "example.com", first.Name(), 10)
-	table.SetBestProxy(key, "example.com", first.Name())
+	table.SetBestProxyAndTCPProbed(key, "example.com", first.Name())
 	s := &Smart{testUrl: "test", routeTable: table}
 
 	result := make(chan struct {
@@ -294,7 +294,7 @@ func TestRaceAndWrap_ClosesLateSuccessfulLoser(t *testing.T) {
 	if best, ok := s.routeTable.GetBestProxy(key, "example.com"); !ok || best != second.Name() {
 		t.Fatalf("best proxy = %q ok=%v, want selected winner %q", best, ok, second.Name())
 	}
-	if !s.routeTable.IsTCPProbed(key, "example.com") {
+	if !routeTCPProbed(s.routeTable, key, "example.com") {
 		t.Fatal("selected winner did not mark route TCP-probed")
 	}
 	var firstUseCount, secondUseCount int64
@@ -328,7 +328,7 @@ func TestRaceAndWrap_FatalErrorStopsScheduling(t *testing.T) {
 
 	table := smart.NewRouteTable(10)
 	table.UpdateLatency(key, "example.com", first.Name(), 10)
-	table.SetBestProxy(key, "example.com", first.Name())
+	table.SetBestProxyAndTCPProbed(key, "example.com", first.Name())
 	s := &Smart{testUrl: "test", routeTable: table}
 	_, err := s.raceAndWrap(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com",
 		[]C.Proxy{first, second}, smartTCPFallbackStagger, nil, "")
@@ -363,7 +363,7 @@ func TestRaceAndWrap_ParentCancellationStopsScheduling(t *testing.T) {
 
 	table := smart.NewRouteTable(10)
 	table.UpdateLatency(key, "example.com", first.Name(), 10)
-	table.SetBestProxy(key, "example.com", first.Name())
+	table.SetBestProxyAndTCPProbed(key, "example.com", first.Name())
 	s := &Smart{testUrl: "test", routeTable: table}
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
@@ -444,7 +444,7 @@ func TestBestFirstRace_BestWinsWithinWindow(t *testing.T) {
 		return nil, errors.New("unexpected other dial")
 	}}
 
-	rt.SetBestProxy(key, "example.com", "best")
+	rt.SetBestProxyAndTCPProbed(key, "example.com", "best")
 
 	start := time.Now()
 	conn, err := s.serialTcpConn(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com", []C.Proxy{best, other})
@@ -480,7 +480,7 @@ func TestBestFirstRace_StaleBestYieldsToFasterFallback(t *testing.T) {
 	}}
 
 	rt.UpdateLatency(key, "example.com", "best", 100)
-	rt.SetBestProxy(key, "example.com", "best")
+	rt.SetBestProxyAndTCPProbed(key, "example.com", "best")
 	wantWindow := 300 * time.Millisecond
 
 	start := time.Now()
@@ -529,7 +529,7 @@ func TestBestFirstRace_BestFailEarlyStartsFallbackImmediately(t *testing.T) {
 		return &stubConn{}, nil
 	}}
 
-	rt.SetBestProxy(key, "example.com", "best")
+	rt.SetBestProxyAndTCPProbed(key, "example.com", "best")
 
 	start := time.Now()
 	conn, err := s.serialTcpConn(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com", []C.Proxy{best, second})
@@ -629,7 +629,7 @@ func TestSmartPolicy_LogSequence_BestWinsWithinWindow(t *testing.T) {
 		t.Error("other should not be dialed")
 		return nil, errors.New("unexpected")
 	}}
-	rt.SetBestProxy(key, "example.com", "best")
+	rt.SetBestProxyAndTCPProbed(key, "example.com", "best")
 
 	conn, err := s.serialTcpConn(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com", []C.Proxy{best, other})
 	if err != nil || conn == nil {
@@ -664,7 +664,7 @@ func TestSmartPolicy_LogSequence_BestWinsAfterFallbackStarts(t *testing.T) {
 	secondStarted := make(chan struct{})
 	secondUnblock := make(chan struct{})
 	second := blockingProxy("second", secondUnblock, &stubConn{}, secondStarted)
-	rt.SetBestProxy(key, "example.com", "best")
+	rt.SetBestProxyAndTCPProbed(key, "example.com", "best")
 
 	result := make(chan struct {
 		conn C.Conn
@@ -727,7 +727,7 @@ func TestSmartPolicy_LogSequence_StaleBestFallsBackToRace(t *testing.T) {
 	second := &stubProxy{name: "second", dial: func(context.Context, *C.Metadata) (C.Conn, error) {
 		return &stubConn{}, nil
 	}}
-	rt.SetBestProxy(key, "example.com", "best")
+	rt.SetBestProxyAndTCPProbed(key, "example.com", "best")
 
 	conn, err := s.serialTcpConn(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com", []C.Proxy{best, second})
 	if err != nil || conn == nil {
@@ -759,7 +759,7 @@ func TestSmartPolicy_LogSequence_BestFailsEarlyStartsFallbackImmediately(t *test
 	second := &stubProxy{name: "second", dial: func(context.Context, *C.Metadata) (C.Conn, error) {
 		return &stubConn{}, nil
 	}}
-	rt.SetBestProxy(key, "example.com", "best")
+	rt.SetBestProxyAndTCPProbed(key, "example.com", "best")
 
 	conn, err := s.serialTcpConn(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com", []C.Proxy{best, second})
 	if err != nil || conn == nil {
@@ -880,4 +880,19 @@ func TestTCPRouteMissingManualSelectionReturnsError(t *testing.T) {
 	if err == nil || conn != nil {
 		t.Fatalf("tcpRoute = (%v, %v), want explicit missing-selection error", conn, err)
 	}
+}
+
+// routeTCPProbed reads the tcp-probed flag through the public snapshot.
+func routeTCPProbed(rt *smart.RouteTable, key, domain string) bool {
+	for _, row := range rt.Snapshot("").Rows {
+		if row.Key != key {
+			continue
+		}
+		for _, d := range row.Domains {
+			if d.Name == domain {
+				return d.TCPProbed
+			}
+		}
+	}
+	return false
 }

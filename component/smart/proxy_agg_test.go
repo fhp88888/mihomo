@@ -88,8 +88,8 @@ func TestAggregateByProxyEmpty(t *testing.T) {
 	}
 }
 
-// TestAggregateDoesNotBlendScore verifies that the aggregation pushes back into
-// proxyAttrs for discovery ordering, but does NOT blend into per-target scores.
+// TestAggregateDoesNotBlendScore verifies that the aggregation does NOT blend
+// into per-target scores.
 func TestAggregateDoesNotBlendScore(t *testing.T) {
 	rt := NewRouteTable(100)
 	key := "ASN:100|example.com"

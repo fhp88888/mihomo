@@ -124,13 +124,6 @@ func (a *DomainAvoidance) Active(now time.Time) bool {
 	return len(a.blocks) != 0
 }
 
-// Suppressed matches ancestor blocks unless the exact host has since answered.
-func (a *DomainAvoidance) Suppressed(host, proxy string, now time.Time) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.blockFor(host, proxy, now).host != ""
-}
-
 func (a *DomainAvoidance) blockFor(host, proxy string, now time.Time) domainBlockKey {
 	if len(a.blocks) == 0 {
 		return domainBlockKey{}

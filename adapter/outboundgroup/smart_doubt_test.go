@@ -11,7 +11,7 @@ func TestDoubtDownloadPromotionRequiresTransferAndBoundsTTFB(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
 	key, domain := "k", "d"
-	s.routeTable.SetBestProxy(key, domain, "a")
+	s.routeTable.SetBestProxyAndTCPProbed(key, domain, "a")
 	generation := s.routeTable.CurrentDoubt(key, domain, time.Now()).Generation
 	d := smart.Doubt{Download: true, RecentTTFB: 100, RecentSpeed: 100000, Generation: generation}
 	s.evaluateDoubtTTFB(key, domain, "a", "b", 10, d)
@@ -35,7 +35,7 @@ func TestDoubtSchedulesEarlyTrialAndDoesNotDuplicate(t *testing.T) {
 	defer s.raceCoordinator.Close()
 	key, domain := "k", "d"
 	now := time.Now()
-	s.routeTable.SetBestProxy(key, domain, "a")
+	s.routeTable.SetBestProxyAndTCPProbed(key, domain, "a")
 	for i := uint64(1); i <= 3; i++ {
 		s.routeTable.ObserveDoubt(key, domain, "a", 100, i, false, now)
 	}
@@ -58,7 +58,7 @@ func TestDownloadValidatedBestSurvivesStaleScoreRanking(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
 	key, domain := "k", "d"
-	s.routeTable.SetBestProxy(key, domain, "a")
+	s.routeTable.SetBestProxyAndTCPProbed(key, domain, "a")
 	generation := s.routeTable.CurrentDoubt(key, domain, time.Now()).Generation
 	s.routeTable.UpdateTTFB(key, domain, "a", 60)
 	s.routeTable.UpdateSpeed(key, domain, "a", 100000)
@@ -83,7 +83,7 @@ func TestDoubtGroupBudgetAcrossTargets(t *testing.T) {
 	now := time.Now()
 	ps := []C.Proxy{&stubProxy{name: "a", delay: 20}, &stubProxy{name: "b", delay: 25}}
 	for _, domain := range []string{"one", "two", "three", "four", "five"} {
-		s.routeTable.SetBestProxy("k", domain, "a")
+		s.routeTable.SetBestProxyAndTCPProbed("k", domain, "a")
 		s.routeTable.UpdateTTFB("k", domain, "b", 100)
 		for i := uint64(1); i <= 3; i++ {
 			s.routeTable.ObserveDoubt("k", domain, "a", 100, i, false, now)
@@ -115,7 +115,7 @@ func TestDoubtCandidateCooldownPreservesBestTTFBBound(t *testing.T) {
 func TestDownloadValidatedRouteCanImproveWithoutNewDoubt(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
-	s.routeTable.SetBestProxy("k", "d", "b")
+	s.routeTable.SetBestProxyAndTCPProbed("k", "d", "b")
 	generation := s.routeTable.CurrentDoubt("k", "d", time.Now()).Generation
 	baseline := smart.Doubt{DownloadValidated: true, RecentTTFB: 100, RecentSpeed: 300000, Generation: generation}
 	s.evaluateDoubtDownload("k", "d", "b", "a", 80, 500000, baseline)

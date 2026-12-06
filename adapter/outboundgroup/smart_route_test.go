@@ -217,7 +217,7 @@ func TestRouteDomain(t *testing.T) {
 		"www.service.gov-tw.test": "jp-ss-1",
 	} {
 		m.Host = host
-		rt.SetBestProxy(key, routeDomain(m), best)
+		rt.SetBestProxyAndTCPProbed(key, routeDomain(m), best)
 	}
 	for host, want := range map[string]string{
 		"gov-tw.test":             "tw-ss-1",
