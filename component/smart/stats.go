@@ -59,10 +59,22 @@ type NodeRank struct {
 	Result      []NodeRankItem `json:"result"`
 }
 
+// Beta-local exclusion codes. Each one is a fixed-TTL exclusion owned by a
+// single Beta sensor; none takes part in Alpha's code precedence, and none
+// updates the host's LastFailure that drives code-2 backoff.
 const (
 	HostStatusStalled            = 7
 	HostStatusHighRetransmission = 8
+	// HostStatusDoubt excludes a node whose measured performance on this host
+	// fell far behind its peers. It never escalates, and neither a reachability
+	// answer nor the robots.txt recovery probe clears it: those observe
+	// reachability, not the performance that triggered the doubt.
+	HostStatusDoubt = 9
 )
+
+func localExclusion(code int) bool {
+	return code == HostStatusStalled || code == HostStatusHighRetransmission || code == HostStatusDoubt
+}
 
 func escalatingHostTTL(count int, initial time.Duration) time.Duration {
 	switch count {
@@ -81,7 +93,7 @@ func escalatingHostTTL(count int, initial time.Duration) time.Duration {
 
 // Host access state ported from Alpha; kept separate from Beta route quality.
 func countsTowardBlock(code int) bool {
-	return code != 1 && code != 2 && code != HostStatusStalled && code != HostStatusHighRetransmission
+	return code != 1 && code != 2 && !localExclusion(code)
 }
 
 func buildHostStatusView(codes map[int]*CodeNodeSet, now int64, hostFailLimit int) (map[string]int, bool) {
@@ -353,7 +365,7 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 	currentCode := -1
 
 	for code, codeSet := range hs.Codes {
-		if codeSet == nil || code == HostStatusStalled || code == HostStatusHighRetransmission {
+		if codeSet == nil || localExclusion(code) {
 			continue
 		}
 		if _, ok := codeSet.Nodes[name]; ok {
@@ -375,7 +387,7 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 
 	if !failure && newCode == 0 {
 		for code, codeSet := range hs.Codes {
-			if code == 1 || code == HostStatusHighRetransmission || codeSet == nil {
+			if code == 1 || code == HostStatusHighRetransmission || code == HostStatusDoubt || codeSet == nil {
 				continue
 			}
 			delete(codeSet.Nodes, name)
@@ -411,12 +423,12 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 		}
 	}
 
-	if currentCode != -1 && currentCode != newCode && newCode != HostStatusStalled && newCode != HostStatusHighRetransmission {
+	if currentCode != -1 && currentCode != newCode && !localExclusion(newCode) {
 		if newCode > currentCode {
 			goto saveAndReturn
 		}
 		for code, codeSet := range hs.Codes {
-			if code == newCode || code == HostStatusStalled || code == HostStatusHighRetransmission || codeSet == nil {
+			if code == newCode || localExclusion(code) || codeSet == nil {
 				continue
 			}
 			delete(codeSet.Nodes, name)
@@ -430,7 +442,7 @@ func (s *Store) UpdateHostStatus(group, config, wildcardTarget string, metadata 
 	}
 
 	if failure || newCode == 3 {
-		if newCode != HostStatusStalled && newCode != HostStatusHighRetransmission {
+		if !localExclusion(newCode) {
 			hs.LastFailure = now
 		}
 

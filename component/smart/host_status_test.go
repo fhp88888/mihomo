@@ -200,3 +200,43 @@ func TestTransportExclusionDoesNotExtendHTTPBackoff(t *testing.T) {
 		t.Fatal("transport exclusion and HTTP backoff did not keep independent clocks")
 	}
 }
+
+// Doubt is a performance exclusion: fixed TTL, no escalation, no effect on the
+// HTTP backoff clock or target stop-loss, and no reachability-based recovery.
+func TestDoubtExclusionIsFixedAndIndependent(t *testing.T) {
+	store, path := newTestStore(t)
+	defer closeTestStore(t, path)
+	cfg, group, target := filepath.Base(path), "g", "doubt.example"
+	meta := &C.Metadata{Host: target}
+	key := FormatDBKey(KeyTypeHostFailures, cfg, group, target)
+	t.Cleanup(func() { hostStatusCache.Delete(key) })
+
+	for i := 0; i < 4; i++ {
+		store.UpdateHostStatus(group, cfg, target, meta, "slow", 5, 0, true, true, HostStatusDoubt, 5*time.Minute)
+	}
+	hs, _ := hostStatusCache.Get(key)
+	hs.mu.Lock()
+	remaining := time.Until(time.Unix(hs.Codes[HostStatusDoubt].Nodes["slow"], 0))
+	lastFailure := hs.LastFailure
+	hs.mu.Unlock()
+	if remaining > 5*time.Minute+time.Second {
+		t.Fatalf("doubt escalated to %v", remaining)
+	}
+	if lastFailure != 0 {
+		t.Fatal("doubt moved the HTTP backoff clock")
+	}
+	if nodes, blocked := store.GetHostStatus(group, cfg, target, 0); nodes["slow"] != HostStatusDoubt || blocked {
+		t.Fatalf("doubt view=%v blocked=%v", nodes, blocked)
+	}
+	store.UpdateHostStatus(group, cfg, target, meta, "slow", 5, 0, false, true, 0, 0)
+	if nodes, _ := store.GetHostStatus(group, cfg, target, 0); nodes["slow"] != HostStatusDoubt {
+		t.Fatal("reachability answer cleared a performance exclusion")
+	}
+	checks, err := store.CheckHostStatus(group, cfg, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := checks[target]["slow"]; ok {
+		t.Fatal("robots.txt recovery probe scheduled for a performance exclusion")
+	}
+}

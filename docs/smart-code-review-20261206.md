@@ -319,6 +319,25 @@ Each arrow is an existing call site. This reorganises responsibilities and adds 
 | 2 | 3, 9 | R1 one cost function for rank, promotion and `Unwrap`; hysteresis applied at the actuator; monotonic freshness; R2 single Best writer | Completion-time ratio does not regress; fewer route flips | Full `advanced-web-loading-bench`: frozen binary, new seeds, 5 rounds. Report ratio, P50/P90/P99, per-site results, early vs late rounds, route usage and flip count |
 | 3 | 7, 8 | R6 aging and uncertainty; optionally UCB/Thompson as variants | Faster recovery from transient slowdown, no added exploration cost | A degradation-and-recovery scenario (the `controller.doubt` stages) plus the full workload. Compare against Phase 2 |
 
+### Status
+
+- **Phase 0 (done).** Production code −4,916 / +116 lines. The scan helpers and the removed
+  route-table setters that tests still use live in `_test.go` files. Two kept guards
+  (`raceStaggered` nil conn, `onFail`) have deliberate tests and stay.
+- **Phase 1 (done).**
+  - F3: a UDP `PacketConn` writes only the UDP Best; TCP latency and `FailedCount` are untouched.
+  - Manual selection still records latency and use count but no longer writes Best.
+  - F2: instead of leaving HostStatus, doubt uses a new Beta-local code 9 (`HostStatusDoubt`).
+    That reuses the existing per-host exclusion filter (AGENTS.md: reuse existing mechanisms)
+    while fixing the actual defect. The exclusion is a fixed 5 min with no escalation. It does
+    not move the code-2 backoff clock, does not count toward stop-loss, and is not lifted by a
+    reachability answer or the `/robots.txt` probe. Codes 7, 8 and 9 share one predicate
+    (`localExclusion`).
+  - F5: deleted, not wired. This removed the doubt-specific promotion, the download hold and
+    the now write-only `Doubt.RecentTTFB/RecentSpeed` and `qualityDoubt.recent`. Promotion
+    stays with `PromoteConnectionScore`.
+  - Each change has a regression test that fails on the pre-change code.
+
 Order rationale: cost rises and evidence weakens down the table. Phases 0 and 1 are cheap and
 local, and each can ship independently. Phase 2 is the highest-leverage behaviour change
 (the goal), and it depends on Phase 0 having reduced the selectors to one. Phase 3 changes the

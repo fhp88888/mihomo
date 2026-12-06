@@ -140,7 +140,7 @@ func TestDownloadDoubtConsumesCompletedConnections(t *testing.T) {
 }
 
 func TestScorePromotionWaitsForCloseAndUsesExplorationEMA(t *testing.T) {
-	for _, size := range []int64{smartDownloadSampleBytes, smartDownloadValidationBytes} {
+	for _, size := range []int64{smartDownloadSampleBytes, 3 * smartDownloadSampleBytes} {
 		rt := smart.NewRouteTable(10)
 		s := &Smart{routeTable: rt, sampleRate: 1}
 		m := &C.Metadata{Host: "speed.example.com"}

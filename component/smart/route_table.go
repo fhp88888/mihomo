@@ -202,20 +202,19 @@ func (r *rowEntry) nearby(domain string) []*domainCell {
 
 // domainCell holds one hostname or IP bucket's routing decisions and quality.
 type domainCell struct {
-	domainName             string
-	tcpBestProxy           string
-	bestGeneration         uint64
-	doubtLeaseUntil        time.Time
-	doubtTrial             uint64
-	doubtNextTrial         time.Time
-	downloadPreferredUntil time.Time
-	udpBestProxy           string
-	tcpProbed              bool
-	lastUsed               int64 // last observed activity
-	firstUsed              int64 // first observation in this process
-	tcpEvaluatedAt         int64 // last time TCP best was evaluated, not merely reused
-	udpEvaluatedAt         int64 // last time UDP best was evaluated, not merely reused
-	proxies                map[string]*proxyCell
+	domainName      string
+	tcpBestProxy    string
+	bestGeneration  uint64
+	doubtLeaseUntil time.Time
+	doubtTrial      uint64
+	doubtNextTrial  time.Time
+	udpBestProxy    string
+	tcpProbed       bool
+	lastUsed        int64 // last observed activity
+	firstUsed       int64 // first observation in this process
+	tcpEvaluatedAt  int64 // last time TCP best was evaluated, not merely reused
+	udpEvaluatedAt  int64 // last time UDP best was evaluated, not merely reused
+	proxies         map[string]*proxyCell
 	// Observation LRU; current TCP and UDP bests are protected on eviction.
 	proxyOrder []string
 }
@@ -458,7 +457,6 @@ func (rt *RouteTable) setDomainState(key, domain, proxy string, setBest, tcpProb
 		if cell.tcpBestProxy != proxy {
 			rt.nextBestGeneration++
 			cell.bestGeneration = rt.nextBestGeneration
-			cell.downloadPreferredUntil = time.Time{}
 			cell.doubtLeaseUntil = time.Time{}
 		}
 		cell.tcpBestProxy = proxy
@@ -1377,7 +1375,6 @@ func (rt *RouteTable) MarkFailed(key, proxy, domain string, penalty float64) {
 		dc.tcpBestProxy = ""
 		rt.nextBestGeneration++
 		dc.bestGeneration = rt.nextBestGeneration
-		dc.downloadPreferredUntil = time.Time{}
 		dc.tcpProbed = false
 		row.rowDirty = true
 	}
@@ -1619,7 +1616,6 @@ func (rt *RouteTable) RemoveProxy(name string) {
 				dc.tcpBestProxy = ""
 				rt.nextBestGeneration++
 				dc.bestGeneration = rt.nextBestGeneration
-				dc.downloadPreferredUntil = time.Time{}
 				dc.tcpProbed = false
 				row.rowDirty = true
 			}

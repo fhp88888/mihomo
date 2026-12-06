@@ -9,10 +9,8 @@ const doubtEvidenceAge = 10 * time.Minute
 
 // Doubt is runtime, target-local evidence. It never marks a node unhealthy.
 type Doubt struct {
-	TTFB, Download          bool
-	DownloadValidated       bool
-	RecentTTFB, RecentSpeed float64
-	Generation              uint64
+	TTFB, Download bool
+	Generation     uint64
 }
 
 func (d Doubt) Active() bool { return d.TTFB || d.Download }
@@ -24,13 +22,13 @@ type doubtVote struct {
 	count      int
 }
 type qualityDoubt struct {
-	reference, deviation, recent float64
-	samples, bad, good           int
-	active                       bool
-	last, started                time.Time
-	votes                        [16]doubtVote
-	next                         int
-	lastGood                     uint64
+	reference, deviation float64
+	samples, bad, good   int
+	active               bool
+	last, started        time.Time
+	votes                [16]doubtVote
+	next                 int
+	lastGood             uint64
 }
 
 func (q *qualityDoubt) observe(value float64, connection uint64, download bool, now time.Time) bool {
@@ -42,7 +40,6 @@ func (q *qualityDoubt) observe(value float64, connection uint64, download bool, 
 		*q = qualityDoubt{}
 	}
 	q.last = now
-	q.recent = applyEMA(q.recent, value, q.samples > 0)
 	if q.samples < 3 {
 		q.reference = applyEMA(q.reference, value, q.samples > 0)
 		q.samples++
@@ -128,16 +125,10 @@ func (rt *RouteTable) ObserveDoubt(key, domain, proxy string, value float64, con
 }
 
 func doubtFor(dc *domainCell, now time.Time) Doubt {
-	d := Doubt{Generation: dc.bestGeneration, DownloadValidated: downloadPreferenceActive(dc, now)}
+	d := Doubt{Generation: dc.bestGeneration}
 	if c := dc.proxies[dc.tcpBestProxy]; c != nil {
 		d.TTFB = c.ttfbDoubt != nil && c.ttfbDoubt.active && now.Sub(c.ttfbDoubt.last) < doubtEvidenceAge && now.Sub(c.ttfbDoubt.started) < doubtEvidenceAge
 		d.Download = c.downloadDoubt != nil && c.downloadDoubt.active && now.Sub(c.downloadDoubt.last) < doubtEvidenceAge && now.Sub(c.downloadDoubt.started) < doubtEvidenceAge
-		if c.ttfbDoubt != nil {
-			d.RecentTTFB = c.ttfbDoubt.recent
-		}
-		if c.downloadDoubt != nil {
-			d.RecentSpeed = c.downloadDoubt.recent
-		}
 	}
 	return d
 }
@@ -177,60 +168,4 @@ func (rt *RouteTable) FinishDoubtTrial(key, domain string, generation, trial uin
 			dc.doubtLeaseUntil = time.Time{}
 		}
 	}
-}
-
-func (rt *RouteTable) PromoteDoubtBest(key, domain, incumbent, challenger string, generation uint64, download bool) bool {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if row := rt.rows[key]; row != nil {
-		if dc := row.domain(domain); dc != nil && dc.bestGeneration == generation && dc.tcpBestProxy == incumbent {
-			rt.setDomainState(key, domain, challenger, true, true, true)
-			if download {
-				dc.downloadPreferredUntil = time.Now().Add(5 * time.Minute)
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// DownloadBestToRetain keeps a transfer-validated incumbent on the normal
-// utilization path. Explicit business exploration still tests alternatives.
-func (rt *RouteTable) DownloadBestToRetain(key, domain string, now time.Time) string {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	if row := rt.rows[key]; row != nil {
-		if dc := row.domain(domain); dc != nil && downloadPreferenceActive(dc, now) {
-			return dc.tcpBestProxy
-		}
-	}
-	return ""
-}
-
-// A first-byte win cannot undo a transfer-validated choice without comparable
-// fresh download evidence. Unknown throughput never becomes fictitious gain.
-func (rt *RouteTable) AllowTTFBPromotion(key, domain, candidate string, now time.Time) bool {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	if row := rt.rows[key]; row != nil {
-		if dc := row.domain(domain); dc != nil && downloadPreferenceActive(dc, now) {
-			best, c := dc.proxies[dc.tcpBestProxy], dc.proxies[candidate]
-			return best != nil && c != nil && best.downloadDoubt != nil && c.downloadDoubt != nil && c.downloadDoubt.samples >= 3 && now.Sub(c.downloadDoubt.last) < 30*time.Second && c.downloadDoubt.recent >= best.downloadDoubt.recent*.8
-		}
-	}
-	return true
-}
-
-// The initial hold prevents an immediate score-only rollback. Thereafter,
-// continuing delivery evidence renews utilization; an arbitrary timer must not
-// undo a still-valid transfer comparison. Idle evidence eventually expires.
-func downloadPreferenceActive(dc *domainCell, now time.Time) bool {
-	if dc.downloadPreferredUntil.IsZero() {
-		return false
-	}
-	if now.Before(dc.downloadPreferredUntil) {
-		return true
-	}
-	best := dc.proxies[dc.tcpBestProxy]
-	return best != nil && best.downloadDoubt != nil && best.downloadDoubt.samples >= 3 && now.Sub(best.downloadDoubt.last) < doubtEvidenceAge
 }

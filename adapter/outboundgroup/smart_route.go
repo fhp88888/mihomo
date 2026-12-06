@@ -245,15 +245,6 @@ func (s *Smart) serialTcpConn(ctx context.Context, metadata *C.Metadata, key, do
 // refreshes their scores, and returns the score-ranked order with best (if any)
 // anchored first.
 func (s *Smart) rankCandidates(key, domain string, proxies []C.Proxy, best C.Proxy) []C.Proxy {
-	if best == nil {
-		retained := s.routeTable.DownloadBestToRetain(key, domain, time.Now())
-		for _, p := range proxies {
-			if p.Name() == retained && p.AliveForTestUrl(s.testUrl) {
-				best = p
-				break
-			}
-		}
-	}
 	over := make([]string, 0, len(proxies))
 	proxyMap := make(map[string]C.Proxy, len(proxies))
 	for _, p := range proxies {
@@ -587,12 +578,10 @@ func (s *Smart) dialAndWrap(ctx context.Context, proxy C.Proxy, metadata *C.Meta
 		return nil, err
 	}
 
-	// Write connectTime to the route table so that all paths (fast-path,
-	// serial fallback, discovery) contribute the same metric. TTFB varies
-	// by connection lifetime and is not available for losers.
+	// A manual selection still contributes real measurements, but it is the
+	// user's choice, not a learned best, so it never writes the route's Best.
 	s.routeTable.UpdateLatency(key, domain, proxy.Name(), connectTime)
 	s.routeTable.IncrementUseCount(key, domain, proxy.Name())
-	s.routeTable.SetBestProxyAndTCPProbed(key, domain, proxy.Name())
 
 	return s.wrapTCPConn(conn, proxy, metadata, connectTime), nil
 }
@@ -993,9 +982,10 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 		}
 	}
 
-	// Rank remaining by latency.  UDP has no TTFB of its own; a TCP-written
-	// TTFB must not gate UDP candidates, otherwise a row with any TCP TTFB
-	// sample could drop every UDP-capable proxy and leave none to try.
+	// Rank remaining by TCP dial latency to the proxy (URL-test delay when
+	// absent). UDP has no quality samples of its own; a TCP-written TTFB must
+	// not gate UDP candidates, otherwise a row with any TCP TTFB sample could
+	// drop every UDP-capable proxy and leave none to try.
 	names := namesOf(udpProxies)
 	ranked := s.routeTable.PreRankLatency(names, s.lastDelayOf(proxies), key, domain)
 
@@ -1022,7 +1012,7 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 	return nil, lastErr
 }
 
-// dialUDPAndWrap dials a UDP proxy and wraps the packet conn for latency collection.
+// dialUDPAndWrap dials a UDP proxy and records it as the route's UDP best.
 func (s *Smart) dialUDPAndWrap(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, key, domain string, evaluated bool) (C.PacketConn, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -1030,10 +1020,7 @@ func (s *Smart) dialUDPAndWrap(ctx context.Context, proxy C.Proxy, metadata *C.M
 	if !s.admitAccessTrial(metadata, proxy.Name()) {
 		return nil, errSmartAccessTrial
 	}
-	start := time.Now()
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
-	connectTime := time.Since(start).Milliseconds()
-
 	if err == nil && pc == nil {
 		err = errors.New("proxy packet listen returned nil connection without error")
 	}
@@ -1041,15 +1028,15 @@ func (s *Smart) dialUDPAndWrap(ctx context.Context, proxy C.Proxy, metadata *C.M
 		return nil, err
 	}
 
-	s.routeTable.UpdateLatency(key, domain, proxy.Name(), connectTime)
-	s.routeTable.IncrementUseCount(key, domain, proxy.Name())
+	// Creating a PacketConn is usually local socket setup and proves no path
+	// to the target. Record only the UDP best; TCP latency and failure state
+	// belong to TCP evidence.
 	s.routeTable.SetUDPBestProxy(key, domain, proxy.Name(), evaluated)
 
 	return s.wrapUDPConn(pc, proxy, metadata), nil
 }
 
-// wrapUDPConn wraps a UDP packet connection. Unlike TCP, UDP does not collect
-// connectTime here — connectTime is already written by dialUDPAndWrap.
+// wrapUDPConn wraps a UDP packet connection. UDP has no quality feedback.
 func (s *Smart) wrapUDPConn(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata) C.PacketConn {
 	pc.AppendToChains(s)
 	return pc

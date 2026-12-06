@@ -120,8 +120,8 @@ func TestDoubtLeaseGenerationAndTargetIsolation(t *testing.T) {
 	}
 	rt.SetBestProxy(key, domain, "b")
 	rt.SetBestProxy(key, domain, "a")
-	if rt.PromoteDoubtBest(key, domain, "a", "c", d.Generation, false) {
-		t.Fatal("ABA feedback promoted old result")
+	if rt.CurrentDoubt(key, domain, now).Generation == d.Generation {
+		t.Fatal("ABA best change kept the old generation")
 	}
 }
 
@@ -143,24 +143,5 @@ func TestDownloadBadTransferInterruptsRecovery(t *testing.T) {
 	q.observe(1000000, 10, true, now)
 	if q.active {
 		t.Fatal("independent clean recovery failed")
-	}
-}
-
-func TestDownloadPreferenceSurvivesFiveMinutesWithFreshDelivery(t *testing.T) {
-	rt := NewRouteTable(10)
-	now := time.Now()
-	key, domain := "k", "d"
-	rt.SetBestProxy(key, domain, "a")
-	generation := rt.CurrentDoubt(key, domain, now).Generation
-	rt.PromoteDoubtBest(key, domain, "a", "b", generation, true)
-	later := now.Add(6 * time.Minute)
-	for i := uint64(1); i <= 3; i++ {
-		rt.ObserveDoubt(key, domain, "b", 400000, i, true, later)
-	}
-	if rt.DownloadBestToRetain(key, domain, later) != "b" || !rt.CurrentDoubt(key, domain, later).DownloadValidated {
-		t.Fatal("fixed timer undid a fresh transfer comparison")
-	}
-	if rt.DownloadBestToRetain(key, domain, later.Add(doubtEvidenceAge+time.Second)) != "" {
-		t.Fatal("idle transfer preference never expired")
 	}
 }
