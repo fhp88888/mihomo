@@ -371,6 +371,30 @@ Each arrow is an existing call site. This reorganises responsibilities and adds 
   - Not done: aging speed and loss, and UCB/Thompson variants. Measure this minimal version
     against a degradation-and-recovery scenario first.
 
+### Benchmark results (advanced-web-loading-bench, prefer_asn off, 8,640 requests per job)
+
+Page-load totals, ratio > 1 means the second version is faster. "Fixed" is the same ratio for the
+two cores' fixed-route references and shows host noise.
+
+| Comparison | Valid paired rounds | Ratio (mean of totals) | Fixed | Per-round range |
+|---|---|---|---|---|
+| Beta / Phase 0 | 3 | 1.065, 1.012, 1.003 | 0.999–1.005 | first round did not repeat |
+| Beta / Phase 1 | 1 | 1.011 | 0.995 | — |
+| Beta / Phase 2 | 1 | 1.021 | 1.002 | — |
+| Beta / Phase 3 | 4 (round 4 Beta rerun alone) | 0.999 | 1.000–1.009 | 0.962–1.052 |
+| Phase 2 / Phase 3 | 4 | 1.002 | 1.004 | 0.947–1.049 |
+
+Conclusion: no measurable speed change from any phase; a single round varies by up to ±5% (Beta
+alone spans 6,425–6,979 s on the same scenario). The refactor's gains are structural and in
+control-loop correctness, not throughput. Rounds lost to host port exhaustion (test suites run in
+parallel) and a Docker port collision were excluded and are kept in the result directories.
+
+Observed in every version, including Beta: 63–75% of bytes go through one node (the fixed-route
+reference: 38%), and doubts cluster on that node across many targets within minutes. Each doubt
+excludes the node per target for 5 min, which fits a target-local slowdown but not node-wide load.
+This, not Phases 0–3, is the likeliest source of a real gain: treat clustered doubts as one
+node-level cause, then give the objective a notion of shared node capacity.
+
 Order rationale: cost rises and evidence weakens down the table. Phases 0 and 1 are cheap and
 local, and each can ship independently. Phase 2 is the highest-leverage behaviour change
 (the goal), and it depends on Phase 0 having reduced the selectors to one. Phase 3 changes the
