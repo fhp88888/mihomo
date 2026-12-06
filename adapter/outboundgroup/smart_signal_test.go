@@ -3,6 +3,7 @@ package outboundgroup
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
@@ -132,5 +133,29 @@ func TestSmartChallengerMarginIgnoresOneSidedSpeed(t *testing.T) {
 	}
 	if rt.ChallengerClearsMargin(key, domain, "a", "cold") {
 		t.Fatal("unmeasured challenger cleared the margin")
+	}
+}
+
+// The review slot measures the node with the oldest evidence before the
+// runner-up by score, so a node slowed by a past transient is re-measured.
+func TestSmartReviewPrefersStaleEvidence(t *testing.T) {
+	s := businessExplorationTestSmart()
+	defer s.raceCoordinator.Close()
+	key, domain := "k", "d"
+	rt := s.routeTable
+	rt.SetBestProxyAndTCPProbed(key, domain, "best")
+	rt.UpdateTTFB(key, domain, "best", 100)
+	rt.UpdateTTFB(key, domain, "runner", 110)
+	rt.UpdateTTFB(key, domain, "stale", 120)
+	rt.RestoreRow(key, domain, "stale", smart.PersistedCell{TTFB: 120, HasTTFBSample: true,
+		TTFBAt: time.Now().Add(-time.Hour).Unix()})
+	st := &businessExplorationState{tried: map[string]bool{"runner": true, "stale": true}, inflight: map[string]int{}}
+	ps := []C.Proxy{&stubProxy{name: "best", delay: 20}, &stubProxy{name: "runner", delay: 25}, &stubProxy{name: "stale", delay: 30}}
+	if p := s.selectBusinessChallenger(st, key, domain, "best", ps, false); p == nil || p.Name() != "stale" {
+		t.Fatalf("review chose %v, want stale", p)
+	}
+	rt.UpdateTTFB(key, domain, "stale", 120)
+	if p := s.selectBusinessChallenger(st, key, domain, "best", ps, false); p == nil || p.Name() != "runner" {
+		t.Fatalf("fresh evidence: review chose %v, want runner", p)
 	}
 }

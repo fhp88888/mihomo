@@ -354,6 +354,22 @@ Each arrow is an existing call site. This reorganises responsibilities and adds 
     a speed bonus to candidates that have a speed sample (an R1 asymmetry among non-incumbents),
     and `calculateScore` is still the objective rather than a completion-time estimate.
     `tcpProbed` stays because the REST snapshot exposes it.
+- **Phase 3 (done, minimal R6).** Aging is one timestamp per cell plus two uses of it. No new
+  scheduler or exploration budget was added.
+  - `proxyCell.TTFBAt` records the last TTFB sample, persisted as `ttfb_at`. Data restored
+    without it counts as old.
+  - Estimator gain: `1 − (1−α)·e^(−age/10 min)`. A current estimate keeps α = 0.2 (1/3 for
+    exploration), so behaviour on active routes is unchanged. A one-hour-old estimate keeps
+    about 0.2% of its weight. This is the Kalman-gain view: prior variance grows with age.
+  - Jitter weight falls with the same factor, because deviation from a stale baseline is drift,
+    not jitter. Otherwise the first fresh sample after a transient would book the whole
+    recovery as jitter and keep the node's score low.
+  - The mature roll's existing review slot now picks the measured node with the oldest
+    evidence, once that evidence is at least 10 min old. Before, it took the score runner-up,
+    so a node slowed by a past transient was almost never re-measured. This is the 3-hour
+    recovery in the production case. Cadence (25/5/2), cost and risk gates are unchanged (R5).
+  - Not done: aging speed and loss, and UCB/Thompson variants. Measure this minimal version
+    against a degradation-and-recovery scenario first.
 
 Order rationale: cost rises and evidence weakens down the table. Phases 0 and 1 are cheap and
 local, and each can ship independently. Phase 2 is the highest-leverage behaviour change

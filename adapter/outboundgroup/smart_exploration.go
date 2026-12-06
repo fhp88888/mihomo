@@ -29,6 +29,9 @@ const (
 	rediscoverEvery     = 25
 	initialExploreEvery = 5
 	fastExploreEvery    = 2
+	// smartReviewAge: a measured node not sampled for this long is reviewed
+	// before the score ranking is consulted. Matches the TTFB aging time.
+	smartReviewAge = 10 * time.Minute
 )
 
 // explorationRouteKey scopes scheduling to one route and target domain.
@@ -120,11 +123,30 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 		return untried
 	}
 	if !cold {
+		if p := s.stalestTested(key, domain, tested); p != nil {
+			return p
+		}
 		if ranked := s.rankCandidates(key, domain, tested, nil); len(ranked) > 0 {
 			return ranked[0]
 		}
 	}
 	return nil
+}
+
+// stalestTested spends a review on the measured node whose evidence is oldest,
+// once that evidence is older than the aging time. Ranking by stale scores
+// would keep reviewing the current runner-up, and a node that was slow during
+// a transient fault would never be measured again.
+func (s *Smart) stalestTested(key, domain string, tested []C.Proxy) C.Proxy {
+	now := time.Now()
+	var stalest C.Proxy
+	oldest := smartReviewAge
+	for _, p := range tested {
+		if age, ok := s.routeTable.ProxyTTFBAge(key, domain, p.Name(), now); ok && age >= oldest {
+			stalest, oldest = p, age
+		}
+	}
+	return stalest
 }
 
 // explorationWorthRisk compares optimistic discovery gain with expected

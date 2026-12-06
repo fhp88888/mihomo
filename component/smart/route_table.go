@@ -256,6 +256,7 @@ type proxyCell struct {
 	PkgLoss               float64 // EMA
 	Speed                 float64 // EMA
 	Jitter                float64 // EMA of |sample - previous TTFB EMA|, 0 means no sample yet
+	TTFBAt                int64   // Unix time of the last TTFB sample; 0 means unknown (old)
 	Score                 float64 // non-EMA score derived from latency, speed, pkgLoss and failedCount
 	HasLatencySample      bool
 	HasTTFBSample         bool
@@ -1022,25 +1023,78 @@ func (rt *RouteTable) updateTTFB(key, domain, proxy string, ttfb int64, explorat
 	row := rt.getOrCreateRow(key)
 	dc := rt.getOrCreateDomainCell(row, domain)
 	cell := rt.getOrCreateCell(dc, proxy)
+	now := time.Now().Unix()
 	oldTTFB := cell.TTFB
-	cell.TTFB = int64(applyObservationEMA(float64(cell.TTFB), float64(ttfb), cell.HasTTFBSample, exploration))
-	cell.HasTTFBSample = true
-
-	// Jitter = EMA of |sample - previous TTFB EMA|. On the first TTFB
-	// sample there is no baseline yet (oldTTFB is 0), so skip the jitter update.
-	if oldTTFB > 0 {
-		deviation := float64(ttfb - oldTTFB)
-		if deviation < 0 {
-			deviation = -deviation
+	if cell.HasTTFBSample {
+		gain := 0.2
+		if exploration {
+			gain = 1.0 / 3.0
 		}
-		cell.Jitter = applyObservationEMA(cell.Jitter, deviation, cell.HasJitterSample, exploration)
-		cell.HasJitterSample = true
+		freshness := ttfbFreshness(cell.TTFBAt, now)
+		// An old estimate carries less information than a new sample, like a
+		// Kalman prior whose variance grows with time: the update gain rises
+		// toward 1 as the previous estimate ages.
+		cell.TTFB = int64(float64(cell.TTFB) + (1-(1-gain)*freshness)*float64(ttfb-cell.TTFB))
+		// Jitter = EMA of |sample - previous TTFB EMA|. Against an old
+		// baseline that deviation is drift, not jitter, so its weight
+		// shrinks with the same freshness.
+		deviation := math.Abs(float64(ttfb - oldTTFB))
+		if cell.HasJitterSample {
+			cell.Jitter += gain * freshness * (deviation - cell.Jitter)
+		} else if freshness > 0 {
+			cell.Jitter = deviation
+			cell.HasJitterSample = true
+		}
+	} else {
+		cell.TTFB = ttfb
+		cell.HasTTFBSample = true
 	}
-
+	cell.TTFBAt = now
 	cell.Dirty = true
 
-	row.lastUsed = time.Now().Unix()
+	row.lastUsed = now
 	rt.touchLRU(key)
+}
+
+// ttfbAgingTime is the age at which a TTFB estimate keeps 1/e of its normal
+// weight against a new sample. It matches the doubt evidence age.
+const ttfbAgingTime = doubtEvidenceAge
+
+// ttfbFreshness is exp(-age/ttfbAgingTime) for an estimate last sampled at
+// lastAt: 1 for a current estimate, 0 for one of unknown age.
+func ttfbFreshness(lastAt, now int64) float64 {
+	if lastAt <= 0 {
+		return 0
+	}
+	age := float64(now - lastAt)
+	if age <= 0 {
+		return 1
+	}
+	return math.Exp(-age / ttfbAgingTime.Seconds())
+}
+
+// ProxyTTFBAge reports how long ago a proxy's TTFB on this route was last
+// sampled. Unknown-age samples restored from older data report ok with an
+// age beyond any threshold.
+func (rt *RouteTable) ProxyTTFBAge(key, domain, proxy string, now time.Time) (time.Duration, bool) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	row := rt.rows[key]
+	if row == nil {
+		return 0, false
+	}
+	dc := row.domain(domain)
+	if dc == nil {
+		return 0, false
+	}
+	cell := dc.proxies[proxy]
+	if cell == nil || !cell.HasTTFBSample {
+		return 0, false
+	}
+	if cell.TTFBAt <= 0 {
+		return time.Duration(math.MaxInt64), true
+	}
+	return now.Sub(time.Unix(cell.TTFBAt, 0)), true
 }
 
 // UpdatePkgLoss updates the EMA packet loss for a (key, domain, proxy) triple.
@@ -1419,7 +1473,7 @@ func (rt *RouteTable) TakePersistence() RoutePersistence {
 						Jitter: leaf.Jitter, UseCount: leaf.UseCount, FailedCount: leaf.FailedCount,
 						HasLatencySample: leaf.HasLatencySample, HasTTFBSample: leaf.HasTTFBSample,
 						HasPkgLossSample: leaf.HasPkgLossSample, HasSpeedSample: leaf.HasSpeedSample,
-						HasJitterSample: leaf.HasJitterSample,
+						HasJitterSample: leaf.HasJitterSample, TTFBAt: leaf.TTFBAt,
 					}
 					leaf.Dirty = false
 					row.rowDirty = true
@@ -1484,11 +1538,12 @@ type PersistedCell struct {
 	UseCount    int64   `json:"use_count"`
 	FailedCount float64 `json:"failed_count"`
 
-	HasLatencySample bool `json:"has_latency_sample"`
-	HasTTFBSample    bool `json:"has_ttfb_sample"`
-	HasPkgLossSample bool `json:"has_pkg_loss_sample"`
-	HasSpeedSample   bool `json:"has_speed_sample"`
-	HasJitterSample  bool `json:"has_jitter_sample"`
+	HasLatencySample bool  `json:"has_latency_sample"`
+	HasTTFBSample    bool  `json:"has_ttfb_sample"`
+	HasPkgLossSample bool  `json:"has_pkg_loss_sample"`
+	HasSpeedSample   bool  `json:"has_speed_sample"`
+	HasJitterSample  bool  `json:"has_jitter_sample"`
+	TTFBAt           int64 `json:"ttfb_at,omitempty"`
 }
 
 // RestoreRow restores a per-(key,domain,proxy) cell from previously persisted
@@ -1517,6 +1572,7 @@ func (rt *RouteTable) RestoreRow(key, domain, proxy string, pc PersistedCell) {
 	cell.HasPkgLossSample = pc.HasPkgLossSample
 	cell.HasSpeedSample = pc.HasSpeedSample
 	cell.HasJitterSample = pc.HasJitterSample
+	cell.TTFBAt = pc.TTFBAt
 	cell.Score = calculateScore(cell.Latency, cell.Speed, cell.PkgLoss, cell.FailedCount, cell.Jitter)
 	cell.Dirty = false
 
