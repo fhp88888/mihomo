@@ -184,8 +184,8 @@ func TestRaceAndWrap_FirstSuccessCancelsLosers(t *testing.T) {
 		err  error
 	}, 1)
 	go func() {
-		conn, err := s.raceAndWrap(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com",
-			[]C.Proxy{first, second, third}, smartTCPFallbackStagger, nil, "")
+		conn, err := s.raceAndWrapPolicy(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com",
+			[]C.Proxy{first, second, third}, smartTCPFallbackStagger, nil, "", "")
 		result <- struct {
 			conn C.Conn
 			err  error
@@ -255,8 +255,8 @@ func TestRaceAndWrap_ClosesLateSuccessfulLoser(t *testing.T) {
 		err  error
 	}, 1)
 	go func() {
-		conn, err := s.raceAndWrap(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com",
-			[]C.Proxy{first, second}, smartTCPFallbackStagger, nil, "")
+		conn, err := s.raceAndWrapPolicy(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com",
+			[]C.Proxy{first, second}, smartTCPFallbackStagger, nil, "", "")
 		result <- struct {
 			conn C.Conn
 			err  error
@@ -330,8 +330,8 @@ func TestRaceAndWrap_FatalErrorStopsScheduling(t *testing.T) {
 	table.UpdateLatency(key, "example.com", first.Name(), 10)
 	table.SetBestProxyAndTCPProbed(key, "example.com", first.Name())
 	s := &Smart{testUrl: "test", routeTable: table}
-	_, err := s.raceAndWrap(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com",
-		[]C.Proxy{first, second}, smartTCPFallbackStagger, nil, "")
+	_, err := s.raceAndWrapPolicy(context.Background(), &C.Metadata{Host: "example.com"}, key, "example.com",
+		[]C.Proxy{first, second}, smartTCPFallbackStagger, nil, "", "")
 	if !errors.Is(err, resolver.ErrIPNotFound) || !tunnel.ShouldStopRetry(err) {
 		t.Fatalf("fatal error = %v, want ErrIPNotFound", err)
 	}
@@ -368,8 +368,8 @@ func TestRaceAndWrap_ParentCancellationStopsScheduling(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, err := s.raceAndWrap(ctx, &C.Metadata{Host: "example.com"}, key, "example.com",
-			[]C.Proxy{first, second}, smartTCPFallbackStagger, nil, "")
+		_, err := s.raceAndWrapPolicy(ctx, &C.Metadata{Host: "example.com"}, key, "example.com",
+			[]C.Proxy{first, second}, smartTCPFallbackStagger, nil, "", "")
 		result <- err
 	}()
 

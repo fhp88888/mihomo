@@ -24,7 +24,9 @@ import (
 )
 
 const (
-	smartBestProxyFreshness = 1 * time.Second
+	// smartUDPBestFreshness bounds how long a UDP best is reused without a
+	// fresh evaluation.
+	smartUDPBestFreshness   = 1 * time.Second
 	smartTCPFallbackStagger = 200 * time.Millisecond
 	// Give the leading candidate a fixed head start before starting fallback.
 	smartFirstDialWindow = 300 * time.Millisecond
@@ -181,64 +183,67 @@ func (s *Smart) routeWithoutExploration(ctx context.Context, m *C.Metadata, key,
 }
 
 func (s *Smart) serialTcpConn(ctx context.Context, metadata *C.Metadata, key, domain string, proxies []C.Proxy) (C.Conn, error) {
-	if bestName, ok := s.routeTable.GetBestProxyIfFresh(key, domain, smartBestProxyFreshness); ok {
-		for _, p := range proxies {
-			if p.Name() == bestName && p.AliveForTestUrl(s.testUrl) {
-				// Part 1 dials only the current best.  If it has not connected
-				// within its fixed dial window, part 2 starts the remaining
-				// candidates as a staggered fallback race.  The best remains in
-				// flight and can still win after the fallback has started.
-				ordered := s.rankCandidates(key, domain, proxies, p)
-				firstWindow := smartFirstDialWindow
-				raceCtx, finishRace, trackErr := s.raceCoordinator.TrackRace(ctx)
-				if trackErr != nil {
-					return nil, trackErr
-				}
-				var drainWG sync.WaitGroup
-				conn, err := s.raceAndWrap(raceCtx, metadata, key, domain, ordered,
-					firstWindow, &drainWG, bestName)
-				// raceAndWrap registers any asynchronous loser drain before it
-				// returns. Keep the coordinator registration alive until that local
-				// drain settles, then release its context and WaitGroup slot.
-				go func() {
-					drainWG.Wait()
-					finishRace()
-				}()
-				if conn != nil || err != nil {
-					return conn, err
-				}
-				return nil, nil
-			}
-		}
-	}
-
-	// The best is stale, unavailable, or failed. Re-rank all healthy proxies so
-	// score changes are applied on a time bound independently of the explicit
-	// exploration cadence. A stale rerank is still only a dial-time hypothesis:
-	// retain the incumbent until the served request's TTFB proves an improvement.
-	ordered := s.rankCandidates(key, domain, proxies, nil)
+	ordered, incumbent := s.routeOrder(key, domain, proxies)
 	if len(ordered) == 0 {
 		return nil, nil
 	}
-	firstWindow := smartFirstDialWindow
-	incumbent, _ := s.routeTable.GetBestProxy(key, domain)
-	log.Debugln("[SmartTrace] stale-rerank key=%s target=%s best=%s first=%s", key, domain, incumbent, ordered[0].Name())
-	incumbentAlive := false
-	for _, proxy := range proxies {
-		if proxy.Name() == incumbent && proxy.AliveForTestUrl(s.testUrl) {
-			incumbentAlive = true
+	if incumbent != "" && ordered[0].Name() != incumbent {
+		// The challenger already clears the promotion margin on recorded
+		// evidence. It leads this race with the incumbent as fallback, and the
+		// Best label moves only when its served connection confirms the gain.
+		log.Debugln("[SmartTrace] challenger-leads key=%s target=%s best=%s first=%s", key, domain, incumbent, ordered[0].Name())
+		return s.raceAndWrapPolicy(ctx, metadata, key, domain, ordered, smartFirstDialWindow, nil, incumbent, ordered[0].Name())
+	}
+	// The leader dials alone for a fixed window; the remaining candidates then
+	// join as a staggered fallback race. The leader stays in flight and can
+	// still win after the fallback has started.
+	raceCtx, finishRace, trackErr := s.raceCoordinator.TrackRace(ctx)
+	if trackErr != nil {
+		return nil, trackErr
+	}
+	var drainWG sync.WaitGroup
+	conn, err := s.raceAndWrapPolicy(raceCtx, metadata, key, domain, ordered, smartFirstDialWindow, &drainWG, incumbent, "")
+	// raceAndWrapPolicy registers any asynchronous loser drain before it
+	// returns. Keep the coordinator registration alive until that local drain
+	// settles, then release its context and WaitGroup slot.
+	go func() {
+		drainWG.Wait()
+		finishRace()
+	}()
+	return conn, err
+}
+
+// routeOrder is the single ordering used by the route actuator and Unwrap.
+// The incumbent leads unless the top-ranked challenger clears the promotion
+// margin, so hysteresis applies where traffic is decided and not only to the
+// Best label. Without an alive incumbent the plain score ranking is used.
+func (s *Smart) routeOrder(key, domain string, proxies []C.Proxy) ([]C.Proxy, string) {
+	ranked := s.rankCandidates(key, domain, proxies, nil)
+	name, ok := s.routeTable.GetBestProxy(key, domain)
+	if !ok {
+		return ranked, ""
+	}
+	var incumbent C.Proxy
+	for _, p := range proxies {
+		if p.Name() == name && p.AliveForTestUrl(s.testUrl) {
+			incumbent = p
 			break
 		}
 	}
-	if !incumbentAlive {
-		incumbent = ""
+	if incumbent == nil {
+		return ranked, ""
 	}
-	conn, err := s.raceAndWrapRecheck(ctx, metadata, key, domain, ordered, firstWindow, nil,
-		incumbent, true)
-	if conn != nil || err != nil {
-		return conn, err
+	if len(ranked) > 0 && ranked[0].Name() != name && s.routeTable.ChallengerClearsMargin(key, domain, name, ranked[0].Name()) {
+		return ranked, name
 	}
-	return nil, nil
+	ordered := make([]C.Proxy, 0, len(ranked)+1)
+	ordered = append(ordered, incumbent)
+	for _, p := range ranked {
+		if p.Name() != name {
+			ordered = append(ordered, p)
+		}
+	}
+	return ordered, name
 }
 
 // rankCandidates filters proxies to alive ones (excluding best when given),
@@ -280,28 +285,15 @@ func (s *Smart) rankCandidates(key, domain string, proxies []C.Proxy, best C.Pro
 	return orderByNamesFrom(ranked, proxyMap)
 }
 
-// raceAndWrap runs a staggered race over ordered and wraps the winner.
+// raceAndWrapPolicy runs a staggered race over ordered and wraps the winner.
 // firstStagger is the gap before the 2nd candidate (ordered[0] is dialed
-// immediately); later candidates follow at smartTCPFallbackStagger.  wg != nil
+// immediately); later candidates follow at smartTCPFallbackStagger. wg != nil
 // makes loser draining asynchronous so the caller returns the winner
 // immediately while late successful losers still sample latency in the
-// background.
-func (s *Smart) raceAndWrap(ctx context.Context, metadata *C.Metadata, key, domain string,
-	ordered []C.Proxy, firstStagger time.Duration, wg *sync.WaitGroup, bestName string) (C.Conn, error) {
-	return s.raceAndWrapPolicy(ctx, metadata, key, domain, ordered, firstStagger, wg, bestName, "", false)
-}
-
-func (s *Smart) raceAndWrapRecheck(ctx context.Context, metadata *C.Metadata, key, domain string,
-	ordered []C.Proxy, firstStagger time.Duration, wg *sync.WaitGroup, bestName string, refreshAfterSample bool) (C.Conn, error) {
-	challenger := ""
-	if len(ordered) > 0 && bestName != "" && ordered[0].Name() != bestName {
-		challenger = ordered[0].Name()
-	}
-	return s.raceAndWrapPolicy(ctx, metadata, key, domain, ordered, firstStagger, wg, bestName, challenger, refreshAfterSample)
-}
-
+// background. A non-empty challenger marks a trial that must not move Best at
+// dial time.
 func (s *Smart) raceAndWrapPolicy(ctx context.Context, metadata *C.Metadata, key, domain string,
-	ordered []C.Proxy, firstStagger time.Duration, wg *sync.WaitGroup, bestName, challenger string, refreshAfterSample bool) (C.Conn, error) {
+	ordered []C.Proxy, firstStagger time.Duration, wg *sync.WaitGroup, bestName, challenger string) (C.Conn, error) {
 	winner, conn, connectTime, err := raceStaggered(ctx, ordered, wg, firstStagger,
 		// Race dials go through dialTCP, which records a genuine dial failure
 		// as pending evidence.
@@ -316,17 +308,15 @@ func (s *Smart) raceAndWrapPolicy(ctx context.Context, metadata *C.Metadata, key
 		// onFail: dialTCP already handles pending failure evidence, so
 		// the race has nothing to add for failures.
 		nil,
-		// onWinner: normal recovery races can promote their dial winner. A stale
-		// route recheck retains its incumbent until first-read evidence validates
-		// the candidate.
+		// onWinner: a fallback that beats a slow incumbent becomes Best at once.
+		// A challenger-led race keeps the incumbent until the served connection
+		// confirms the gain at close.
 		func(proxy C.Proxy, connectTime int64) {
 			tag := staggerTag(ordered, proxy.Name(), bestName)
 			log.Infoln("[Smart] route key=%s target=%s routed via %s (%dms, %s)", key, domain, proxy.Name(), connectTime, tag)
 			s.routeTable.IncrementUseCount(key, domain, proxy.Name())
-			if challenger != "" && bestName != "" {
-				s.routeTable.SetTCPProbedPreserveEvaluation(key, domain)
-			} else if bestName != "" && proxy.Name() == bestName {
-				s.routeTable.SetTCPProbedPreserveEvaluation(key, domain)
+			if bestName != "" && (challenger != "" || proxy.Name() == bestName) {
+				s.routeTable.SetTCPProbed(key, domain)
 			} else if bestName != "" {
 				s.routeTable.PromoteTCPBestAfterFallback(key, domain, bestName, proxy.Name())
 			} else {
@@ -340,7 +330,7 @@ func (s *Smart) raceAndWrapPolicy(ctx context.Context, metadata *C.Metadata, key
 	if conn == nil {
 		return nil, nil
 	}
-	return s.wrapTCPConnWithExploration(conn, winner, metadata, connectTime, bestName, challenger, refreshAfterSample), nil
+	return s.wrapTCPConnWithExploration(conn, winner, metadata, connectTime, bestName, challenger), nil
 }
 
 // staggerTag identifies the winner by its position in this race. When a best
@@ -596,9 +586,9 @@ func (s *Smart) dialBusinessRoute(ctx context.Context, m *C.Metadata, key, domai
 	if !trial || incumbent == "" {
 		s.routeTable.PromoteTCPBestAfterFallback(key, domain, incumbent, p.Name())
 	}
-	s.routeTable.SetTCPProbedPreserveEvaluation(key, domain)
+	s.routeTable.SetTCPProbed(key, domain)
 	if trial {
-		return s.wrapTCPConnWithExploration(conn, p, m, latency, incumbent, p.Name(), false), nil
+		return s.wrapTCPConnWithExploration(conn, p, m, latency, incumbent, p.Name()), nil
 	}
 	return s.wrapTCPConn(conn, p, m, latency), nil
 }
@@ -662,10 +652,10 @@ func (t *tcpTimingConn) Upstream() any { return t.Conn }
 // and speed, and penalize RST / early-death failures.  Latency (dial connectTime)
 // is recorded at dial time by the callers, not here.
 func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64) C.Conn {
-	return s.wrapTCPConnWithExploration(c, proxy, metadata, connectTime, "", "", false)
+	return s.wrapTCPConnWithExploration(c, proxy, metadata, connectTime, "", "")
 }
 
-func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, incumbent, challenger string, refreshAfterSample bool) C.Conn {
+func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, incumbent, challenger string) C.Conn {
 	if s.exitWatch != nil && metadata.RoutingHost() != "" && metadata.DstPort == 443 && metadata.Type != C.INNER && s.selected == "" {
 		s.exitWatch.MaybeProbe(s.ctx, proxy)
 	}
@@ -756,13 +746,6 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 		// the updated challenger history with incumbent history.
 		if baselineOK {
 			s.routeTable.UpdateExplorationRegret(key, domain, challenger, float64(ttfb)-baseline.Mean)
-		}
-		if refreshAfterSample {
-			// A stale-route recheck has completed even if its candidate did not
-			// beat the incumbent. Without this, every subsequent request remains
-			// stale and repeats the same forced challenger trial.
-			s.routeTable.SetTCPProbed(key, domain)
-			log.Debugln("[SmartTrace] recheck-complete key=%s target=%s winner=%s incumbent=%s", key, domain, proxy.Name(), incumbent)
 		}
 
 	})
@@ -958,7 +941,7 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 
 	// Try fresh best proxy first
 	failedBest := ""
-	if bestName, ok := s.routeTable.GetUDPBestProxyIfFresh(key, domain, smartBestProxyFreshness); ok {
+	if bestName, ok := s.routeTable.GetUDPBestProxyIfFresh(key, domain, smartUDPBestFreshness); ok {
 		for _, p := range udpProxies {
 			if p.Name() == bestName {
 				dialCtx, dialCancel := context.WithTimeout(ctx, C.DefaultUDPTimeout)

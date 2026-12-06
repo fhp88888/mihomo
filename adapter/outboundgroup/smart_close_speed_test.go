@@ -41,7 +41,7 @@ func TestSmartSpeedUpdatesOnceOnClose(t *testing.T) {
 			if tc.trial {
 				challenger = "p"
 			}
-			conn := s.wrapTCPConnWithExploration(&closeSpeedTestConn{}, &stubProxy{name: "p"}, m, 100, "", challenger, false)
+			conn := s.wrapTCPConnWithExploration(&closeSpeedTestConn{}, &stubProxy{name: "p"}, m, 100, "", challenger)
 			tracker := statistic.NewTCPTracker(conn, statistic.DefaultManager, m, nil, 0, 0, false)
 			defer statistic.DefaultManager.Leave(tracker)
 			for i := 0; i < 100; i++ {
@@ -158,7 +158,7 @@ func TestScorePromotionWaitsForCloseAndUsesExplorationEMA(t *testing.T) {
 			rt.ObserveDoubt(key, domain, "a", 10000, i, true, now)
 		}
 		rt.ObserveDoubt(key, domain, "a", 100, 1, false, now)
-		conn := s.wrapTCPConnWithExploration(&closeSpeedTestConn{}, &stubProxy{name: "b"}, m, 100, "a", "b", false)
+		conn := s.wrapTCPConnWithExploration(&closeSpeedTestConn{}, &stubProxy{name: "b"}, m, 100, "a", "b")
 		tracker := statistic.NewTCPTracker(conn, statistic.DefaultManager, m, nil, 0, size, false)
 		_, _ = conn.Read(make([]byte, 1))
 		tracker.Info().MaxDownloadRate.Store(1000000)

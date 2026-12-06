@@ -85,3 +85,52 @@ func TestSmartManualSelectionDoesNotWriteBest(t *testing.T) {
 		t.Fatal("manual selection did not record its measurement")
 	}
 }
+
+// The promotion margin applies where traffic is decided: a challenger within
+// the margin never leads, however long since the incumbent was evaluated.
+func TestSmartRouteOrderAppliesMarginAtActuator(t *testing.T) {
+	s, rt, pc := newBestRaceSmart()
+	defer pc.Close()
+	a, b := &stubProxy{name: "a", delay: 30}, &stubProxy{name: "b", delay: 20}
+	ps := []C.Proxy{a, b}
+	key, domain := "k", "d.example"
+	rt.SetBestProxyAndTCPProbed(key, domain, "a")
+	rt.UpdateTTFB(key, domain, "a", 100)
+	rt.UpdateTTFB(key, domain, "b", 98) // ranks first, but within 5%
+
+	ordered, incumbent := s.routeOrder(key, domain, ps)
+	if incumbent != "a" || ordered[0].Name() != "a" || len(ordered) != 2 {
+		t.Fatalf("near-equal challenger led: %v incumbent=%q", namesOf(ordered), incumbent)
+	}
+
+	for i := 0; i < 10; i++ {
+		rt.UpdateTTFB(key, domain, "b", 50)
+	}
+	ordered, incumbent = s.routeOrder(key, domain, ps)
+	if incumbent != "a" || ordered[0].Name() != "b" {
+		t.Fatalf("clear winner did not lead: %v incumbent=%q", namesOf(ordered), incumbent)
+	}
+	if best, _ := rt.GetBestProxy(key, domain); best != "a" {
+		t.Fatal("ordering moved the Best label before close")
+	}
+}
+
+// Throughput measured on one side only is not a numeric advantage.
+func TestSmartChallengerMarginIgnoresOneSidedSpeed(t *testing.T) {
+	rt := smart.NewRouteTable(10)
+	key, domain := "k", "d"
+	rt.SetBestProxyAndTCPProbed(key, domain, "a")
+	rt.UpdateTTFB(key, domain, "a", 100)
+	rt.UpdateTTFB(key, domain, "b", 100)
+	rt.UpdateSpeed(key, domain, "b", 50*1024*1024)
+	if rt.ChallengerClearsMargin(key, domain, "a", "b") {
+		t.Fatal("one-sided speed sample cleared the margin")
+	}
+	rt.UpdateSpeed(key, domain, "a", 100*1024)
+	if !rt.ChallengerClearsMargin(key, domain, "a", "b") {
+		t.Fatal("comparable speed advantage ignored")
+	}
+	if rt.ChallengerClearsMargin(key, domain, "a", "cold") {
+		t.Fatal("unmeasured challenger cleared the margin")
+	}
+}

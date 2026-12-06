@@ -30,16 +30,10 @@ func (rt *RouteTable) IsTCPProbed(key, domain string) bool {
 func (rt *RouteTable) SetBestProxy(key, domain, proxy string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	rt.setDomainState(key, domain, proxy, true, false, true)
+	rt.setDomainState(key, domain, proxy, true, false)
 }
 func (rt *RouteTable) PromoteTCPBestIfCurrent(key, domain, incumbent, challenger string) bool {
 	return rt.promoteTCPBestIfCurrent(key, domain, incumbent, challenger, false)
-}
-
-func (rt *RouteTable) SetBestProxyAndTCPProbedPreserveEvaluation(key, domain, proxy string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	rt.setDomainState(key, domain, proxy, true, true, false)
 }
 
 func (rt *RouteTable) RouteFamilyTTFBProxyCount(domain string) int {

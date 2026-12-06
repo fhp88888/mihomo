@@ -768,52 +768,21 @@ func TestSnapshotIncludesScore(t *testing.T) {
 	}
 }
 
-func TestGetBestProxyIfFresh(t *testing.T) {
-	rt := NewRouteTable(100)
-	key := "ASN:64512"
-	rt.SetBestProxy(key, testDomain, "proxy-a")
-
-	name, ok := rt.GetBestProxyIfFresh(key, testDomain, 20*time.Second)
-	if !ok || name != "proxy-a" {
-		t.Fatalf("expected fresh proxy-a, got %s ok=%v", name, ok)
-	}
-
-	rt.mu.Lock()
-	rt.rows[key].domain(testDomain).tcpEvaluatedAt = time.Now().Add(-21 * time.Second).Unix()
-	rt.mu.Unlock()
-
-	if name, ok := rt.GetBestProxyIfFresh(key, testDomain, 20*time.Second); ok {
-		t.Fatalf("expected stale best proxy to be unavailable, got %s", name)
-	}
-}
-
-func TestBestReuseDoesNotRefreshEvaluationTime(t *testing.T) {
+func TestUDPBestReuseDoesNotRefreshEvaluationTime(t *testing.T) {
 	rt := NewRouteTable(10)
 	key := "TARGET:example.com"
-	rt.SetBestProxyAndTCPProbed(key, testDomain, "tcp-proxy")
 	rt.SetUDPBestProxy(key, testDomain, "udp-proxy", true)
 
 	stale := time.Now().Add(-10 * time.Second).Unix()
 	rt.mu.Lock()
-	cell := rt.rows[key].domain(testDomain)
-	cell.tcpEvaluatedAt = stale
-	cell.udpEvaluatedAt = stale
+	rt.rows[key].domain(testDomain).udpEvaluatedAt = stale
 	rt.mu.Unlock()
 
-	rt.SetBestProxyAndTCPProbedPreserveEvaluation(key, testDomain, "tcp-proxy")
 	rt.SetUDPBestProxy(key, testDomain, "udp-proxy", false)
-	if _, ok := rt.GetBestProxyIfFresh(key, testDomain, 5*time.Second); ok {
-		t.Fatal("TCP best reuse refreshed its evaluation time")
-	}
 	if _, ok := rt.GetUDPBestProxyIfFresh(key, testDomain, 5*time.Second); ok {
 		t.Fatal("UDP best reuse refreshed its evaluation time")
 	}
-
-	rt.SetBestProxyAndTCPProbed(key, testDomain, "tcp-proxy")
 	rt.SetUDPBestProxy(key, testDomain, "udp-proxy", true)
-	if _, ok := rt.GetBestProxyIfFresh(key, testDomain, 5*time.Second); !ok {
-		t.Fatal("TCP re-evaluation did not refresh freshness")
-	}
 	if _, ok := rt.GetUDPBestProxyIfFresh(key, testDomain, 5*time.Second); !ok {
 		t.Fatal("UDP re-evaluation did not refresh freshness")
 	}
@@ -826,11 +795,11 @@ func TestLateExplorationCannotRestoreOldBest(t *testing.T) {
 
 	// Two requests captured old-best. The first promotes a challenger while
 	// the second is still dialing; its late dial result must not restore it.
-	rt.SetTCPProbedPreserveEvaluation(key, testDomain)
+	rt.SetTCPProbed(key, testDomain)
 	if !rt.PromoteTCPBestIfCurrent(key, testDomain, "old-best", "new-best") {
 		t.Fatal("first challenger was not promoted")
 	}
-	rt.SetTCPProbedPreserveEvaluation(key, testDomain)
+	rt.SetTCPProbed(key, testDomain)
 	if best, _ := rt.GetBestProxy(key, testDomain); best != "new-best" {
 		t.Fatalf("late dial restored %q, want new-best", best)
 	}
@@ -1099,7 +1068,6 @@ func TestConcurrentSafety(t *testing.T) {
 			rt.PreRankLatency([]string{"proxy-a", "proxy-b"}, nil, "", "")
 			rt.RefreshScores(key, testDomain, []string{"proxy-a", "proxy-b"})
 			rt.RankByScore([]string{"proxy-a", "proxy-b"}, nil, key, testDomain)
-			rt.GetBestProxyIfFresh(key, testDomain, time.Second)
 			rt.Snapshot("test")
 		}(i)
 	}

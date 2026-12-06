@@ -210,8 +210,8 @@ func TestSmartInterfaceFailurePreservesBestAfterRecovery(t *testing.T) {
 	if best, _ := s.routeTable.GetBestProxy(key, domain); best != ss.Name() {
 		t.Fatalf("best = %q, want %q", best, ss.Name())
 	}
-	conn, err = s.raceAndWrap(context.Background(), m, key, domain,
-		[]C.Proxy{adapter.NewProxy(ss), witness}, smartFirstDialWindow, nil, ss.Name())
+	conn, err = s.raceAndWrapPolicy(context.Background(), m, key, domain,
+		[]C.Proxy{adapter.NewProxy(ss), witness}, smartFirstDialWindow, nil, ss.Name(), "")
 	if err != nil || conn == nil {
 		t.Fatalf("healthy TCP fallback failed: %v", err)
 	}

@@ -337,6 +337,23 @@ Each arrow is an existing call site. This reorganises responsibilities and adds 
     the now write-only `Doubt.RecentTTFB/RecentSpeed` and `qualityDoubt.recent`. Promotion
     stays with `PromoteConnectionScore`.
   - Each change has a regression test that fails on the pre-change code.
+- **Phase 2 (done, scoped).**
+  - F1: `routeOrder` is the one ordering for the TCP actuator and `Unwrap`. The incumbent leads
+    unless the top-ranked challenger clears the same 5% margin that `PromoteConnectionScore`
+    uses, computed by the shared `comparableScores`. An unmeasured speed or loss dimension is
+    never an advantage. When a challenger leads, the incumbent stays in the race as fallback and
+    keeps the Best label until the served connection confirms the gain at close.
+  - That made the 1 s TCP freshness gate unnecessary, so the whole-second timestamp problem
+    (level 9) went with it. Removed: `GetBestProxyIfFresh`, `tcpEvaluatedAt` (including its
+    persisted field), `SetTCPProbedPreserveEvaluation`, the `raceAndWrap*` wrappers and
+    `refreshAfterSample`. UDP keeps its own 1 s freshness (`smartUDPBestFreshness`).
+  - R2: `setBestLocked` is the single writer of the TCP best. It bumps the generation and clears
+    the doubt lease on every change. Before, the clears in `MarkFailed` and `RemoveProxy` left
+    the lease in place.
+  - Not done in this phase, to keep one behaviour change per ablation: `RankByScore` still gives
+    a speed bonus to candidates that have a speed sample (an R1 asymmetry among non-incumbents),
+    and `calculateScore` is still the objective rather than a completion-time estimate.
+    `tcpProbed` stays because the REST snapshot exposes it.
 
 Order rationale: cost rises and evidence weakens down the table. Phases 0 and 1 are cheap and
 local, and each can ship independently. Phase 2 is the highest-leverage behaviour change

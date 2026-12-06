@@ -214,45 +214,17 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	}
 	key := routeKey(metadata)
 	domain := routeDomain(metadata)
-	if bestName, ok := s.routeTable.GetBestProxyIfFresh(key, domain, smartBestProxyFreshness); ok {
-		for _, p := range proxies {
-			if p.Name() == bestName && p.AliveForTestUrl(s.testUrl) {
-				return p
-			}
-		}
+	// Report the proxy the TCP actuator would lead with.
+	if ordered, _ := s.routeOrder(key, domain, proxies); len(ordered) > 0 {
+		return ordered[0]
 	}
-
-	// Fallback: rank by score
-	names := make([]string, 0, len(proxies))
+	// Nothing ranked (all alive proxies were pruned, or none is alive): prefer
+	// an alive proxy over a possibly dead proxies[0].
 	for _, p := range proxies {
 		if p.AliveForTestUrl(s.testUrl) {
-			names = append(names, p.Name())
+			return p
 		}
 	}
-	if len(names) == 0 {
-		return proxies[0]
-	}
-	s.routeTable.RefreshScores(key, domain, names)
-	ranked := s.routeTable.RankByScore(names, s.lastDelayOf(proxies), key, domain)
-
-	for _, name := range ranked {
-		for _, p := range proxies {
-			if p.Name() == name {
-				return p
-			}
-		}
-	}
-
-	// ranked is empty (all alive proxies were dropped, e.g. latency > min TTFB):
-	// fall back to the first alive proxy rather than a possibly-dead proxies[0].
-	for _, name := range names {
-		for _, p := range proxies {
-			if p.Name() == name {
-				return p
-			}
-		}
-	}
-
 	return proxies[0]
 }
 

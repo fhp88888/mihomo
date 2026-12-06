@@ -212,7 +212,6 @@ type domainCell struct {
 	tcpProbed       bool
 	lastUsed        int64 // last observed activity
 	firstUsed       int64 // first observation in this process
-	tcpEvaluatedAt  int64 // last time TCP best was evaluated, not merely reused
 	udpEvaluatedAt  int64 // last time UDP best was evaluated, not merely reused
 	proxies         map[string]*proxyCell
 	// Observation LRU; current TCP and UDP bests are protected on eviction.
@@ -411,25 +410,6 @@ func (rt *RouteTable) GetBestProxy(key, domain string) (string, bool) {
 	return cell.tcpBestProxy, true
 }
 
-// GetBestProxyIfFresh returns the current best proxy for a route key's domain
-// when that domain's best is younger than maxAge.
-func (rt *RouteTable) GetBestProxyIfFresh(key, domain string, maxAge time.Duration) (string, bool) {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return "", false
-	}
-	cell := row.domain(domain)
-	if cell == nil || cell.tcpBestProxy == "" {
-		return "", false
-	}
-	if time.Since(time.Unix(cell.tcpEvaluatedAt, 0)) >= maxAge {
-		return "", false
-	}
-	return cell.tcpBestProxy, true
-}
-
 // GetUDPBestProxyIfFresh returns the current UDP best for a route key's domain
 // when it was used within maxAge.
 func (rt *RouteTable) GetUDPBestProxyIfFresh(key, domain string, maxAge time.Duration) (string, bool) {
@@ -450,26 +430,34 @@ func (rt *RouteTable) GetUDPBestProxyIfFresh(key, domain string, maxAge time.Dur
 }
 
 // setDomainState updates a domain's routing state.  Caller holds mu.
-func (rt *RouteTable) setDomainState(key, domain, proxy string, setBest, tcpProbed, evaluated bool) {
+func (rt *RouteTable) setDomainState(key, domain, proxy string, setBest, tcpProbed bool) {
 	row := rt.getOrCreateRow(key)
 	cell := rt.getOrCreateDomainCell(row, domain)
 	if setBest {
-		if cell.tcpBestProxy != proxy {
-			rt.nextBestGeneration++
-			cell.bestGeneration = rt.nextBestGeneration
-			cell.doubtLeaseUntil = time.Time{}
-		}
-		cell.tcpBestProxy = proxy
+		rt.setBestLocked(cell, proxy)
 	}
 	cell.tcpProbed = tcpProbed
 	cell.lastUsed = time.Now().Unix()
-	if evaluated {
-		cell.tcpEvaluatedAt = cell.lastUsed
-	}
-	row.lastUsed = time.Now().Unix()
+	row.lastUsed = cell.lastUsed
 	row.rowDirty = true
 
 	rt.touchLRU(key)
+}
+
+// setBestLocked is the only writer of a domain's TCP best. Every change starts
+// a new generation, so late feedback and doubt leases bound to the previous
+// best are rejected. Caller holds mu.
+func (rt *RouteTable) setBestLocked(cell *domainCell, proxy string) {
+	if cell.tcpBestProxy == proxy {
+		return
+	}
+	rt.nextBestGeneration++
+	cell.bestGeneration = rt.nextBestGeneration
+	cell.doubtLeaseUntil = time.Time{}
+	cell.tcpBestProxy = proxy
+	if proxy == "" {
+		cell.tcpProbed = false
+	}
 }
 
 // SetUDPBestProxy updates UDP routing state without modifying TCP best/probed.
@@ -489,20 +477,12 @@ func (rt *RouteTable) SetUDPBestProxy(key, domain, proxy string, evaluated bool)
 	rt.touchLRU(key)
 }
 
-// SetTCPProbed marks a route key's domain as having completed TCP discovery.
+// SetTCPProbed records a successful TCP dial on a route without changing its
+// best. Another in-flight request may already have promoted a new best.
 func (rt *RouteTable) SetTCPProbed(key, domain string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	rt.setDomainState(key, domain, "", false, true, true)
-}
-
-// SetTCPProbedPreserveEvaluation records a successful exploration dial without
-// replacing the best or refreshing its evaluation time. Another in-flight
-// request may already have promoted a new best since this dial began.
-func (rt *RouteTable) SetTCPProbedPreserveEvaluation(key, domain string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	rt.setDomainState(key, domain, "", false, true, false)
+	rt.setDomainState(key, domain, "", false, true)
 }
 
 // PromoteTCPBestAfterFallback also accepts an empty best: a failed dial may
@@ -522,7 +502,7 @@ func (rt *RouteTable) promoteTCPBestIfCurrent(key, domain, incumbent, challenger
 	if cell == nil || cell.tcpBestProxy != incumbent && (!allowEmpty || cell.tcpBestProxy != "") {
 		return false
 	}
-	rt.setDomainState(key, domain, challenger, true, true, true)
+	rt.setDomainState(key, domain, challenger, true, true)
 	return true
 }
 
@@ -532,7 +512,7 @@ func (rt *RouteTable) promoteTCPBestIfCurrent(key, domain, incumbent, challenger
 func (rt *RouteTable) SetBestProxyAndTCPProbed(key, domain, proxy string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	rt.setDomainState(key, domain, proxy, true, true, true)
+	rt.setDomainState(key, domain, proxy, true, true)
 }
 
 // getOrCreateCell returns the proxy cell within a domain, creating it if needed.
@@ -1372,10 +1352,7 @@ func (rt *RouteTable) MarkFailed(key, proxy, domain string, penalty float64) {
 	cell.Dirty = true
 
 	if dc.tcpBestProxy == proxy {
-		dc.tcpBestProxy = ""
-		rt.nextBestGeneration++
-		dc.bestGeneration = rt.nextBestGeneration
-		dc.tcpProbed = false
+		rt.setBestLocked(dc, "")
 		row.rowDirty = true
 	}
 }
@@ -1462,7 +1439,7 @@ func (rt *RouteTable) TakePersistence() RoutePersistence {
 			}
 			domains[dc.domainName] = PersistedDomain{
 				Proxies: proxies, TCPBestProxy: dc.tcpBestProxy, UDPBestProxy: dc.udpBestProxy,
-				TCPEvaluatedAt: dc.tcpEvaluatedAt, UDPEvaluatedAt: dc.udpEvaluatedAt, TCPProbed: dc.tcpProbed,
+				UDPEvaluatedAt: dc.udpEvaluatedAt, TCPProbed: dc.tcpProbed,
 			}
 		}
 		change.Rows[key] = PersistedRow{Domains: domains}
@@ -1551,7 +1528,6 @@ type PersistedDomain struct {
 	Proxies        []string `json:"proxies"`
 	TCPBestProxy   string   `json:"tcp_best_proxy,omitempty"`
 	UDPBestProxy   string   `json:"udp_best_proxy,omitempty"`
-	TCPEvaluatedAt int64    `json:"tcp_evaluated_at,omitempty"`
 	UDPEvaluatedAt int64    `json:"udp_evaluated_at,omitempty"`
 	TCPProbed      bool     `json:"tcp_probed"`
 }
@@ -1587,7 +1563,6 @@ func (rt *RouteTable) RestoreRowMeta(key string, pr PersistedRow) {
 		cell.tcpBestProxy = pd.TCPBestProxy
 		cell.udpBestProxy = pd.UDPBestProxy
 		cell.tcpProbed = pd.TCPProbed
-		cell.tcpEvaluatedAt = pd.TCPEvaluatedAt
 		cell.udpEvaluatedAt = pd.UDPEvaluatedAt
 	}
 
@@ -1613,10 +1588,7 @@ func (rt *RouteTable) RemoveProxy(name string) {
 				}
 			}
 			if dc.tcpBestProxy == name {
-				dc.tcpBestProxy = ""
-				rt.nextBestGeneration++
-				dc.bestGeneration = rt.nextBestGeneration
-				dc.tcpProbed = false
+				rt.setBestLocked(dc, "")
 				row.rowDirty = true
 			}
 			if dc.udpBestProxy == name {
