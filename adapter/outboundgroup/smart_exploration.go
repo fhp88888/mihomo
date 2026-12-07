@@ -65,13 +65,33 @@ func explorationURLTestDelay(p C.Proxy, url string) uint16 {
 	return d
 }
 
-// explorationCostAllowed uses URL-test delay as an empirical lower bound on
-// target TTFB. Without a measured incumbent, leave discovery unrestricted.
-func explorationCostAllowed(delay uint16, best smart.TTFBPrior, hasBest bool) bool {
-	if !hasBest || best.Mean <= 0 {
+// explorationCostAllowed compares like with like: the candidate's URL-test
+// delay against the incumbent's, both measured with the same request to the
+// same host. The difference estimates the extra path cost the candidate adds,
+// and it may not exceed the damage budget a trial is allowed to risk. URL-test
+// delay is not compared with target TTFB: it spans a full HTTPS request to
+// another host, so it exceeds a good TTFB and would close every trial.
+// Without a measured incumbent, leave discovery unrestricted.
+func explorationCostAllowed(delay, bestDelay uint16, best smart.TTFBPrior, hasBest bool) bool {
+	if !hasBest || best.Mean <= 0 || bestDelay == 65535 {
 		return true
 	}
-	return delay != 65535 && float64(delay) < best.Mean
+	return delay != 65535 && float64(delay)-float64(bestDelay) <= explorationDamageBudget(best.Mean)
+}
+
+// explorationDamageBudget is the TTFB a single trial may lose against the
+// incumbent's mean.
+func explorationDamageBudget(bestMean float64) float64 {
+	return math.Max(bestMean*smartExploreDamageFraction, smartExploreMinDamageBudget)
+}
+
+func proxyURLTestDelay(ps []C.Proxy, name, url string) uint16 {
+	for _, p := range ps {
+		if p.Name() == name {
+			return explorationURLTestDelay(p, url)
+		}
+	}
+	return 65535
 }
 
 // Caller holds explorationMu. Choose the fastest eligible untried node by URL-test.
@@ -93,6 +113,7 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 		return explorationURLTestDelay(ordered[i], s.testUrl) < explorationURLTestDelay(ordered[j], s.testUrl)
 	})
 	bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
+	bestDelay := proxyURLTestDelay(ps, best, s.testUrl)
 	tested := []C.Proxy{}
 	var untried C.Proxy
 	for _, p := range ordered {
@@ -102,7 +123,7 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 				continue
 			}
 		}
-		costOK := explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestPrior, hasBestPrior)
+		costOK := explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestDelay, bestPrior, hasBestPrior)
 		if name == best || st.inflight[name] > 0 || !p.AliveForTestUrl(s.testUrl) || s.routeTable.ProxyFailedCount(key, domain, name) > 0 {
 			continue
 		}
@@ -174,10 +195,7 @@ func (s *Smart) explorationWorthRisk(key, domain, bestName, challengerName strin
 	if potentialDamage < 0 {
 		potentialDamage = 0
 	}
-	damageBudget := best.Mean * smartExploreDamageFraction
-	if damageBudget < smartExploreMinDamageBudget {
-		damageBudget = smartExploreMinDamageBudget
-	}
+	damageBudget := explorationDamageBudget(best.Mean)
 	futureGain := potentialGain * s.routeTable.ExpectedFutureRequests(domain, 30*time.Second)
 	riskBudget := potentialDamage
 	if risk, ok := s.routeTable.ExplorationRisk(domain, challengerName); ok {
@@ -280,10 +298,11 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 		}
 		remaining -= s.routeTable.RouteTTFBProxyCount(key, domain)
 		bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
+		bestDelay := proxyURLTestDelay(healthy, best, s.testUrl)
 		eligible := 0
 		for _, p := range healthy {
 			name := p.Name()
-			if name != best && !st.tried[name] && st.inflight[name] == 0 && !s.routeTable.ProxyHasTTFBSample(key, domain, name) && s.routeTable.ProxyFailedCount(key, domain, name) == 0 && explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestPrior, hasBestPrior) && s.explorationWorthRisk(key, domain, best, name) {
+			if name != best && !st.tried[name] && st.inflight[name] == 0 && !s.routeTable.ProxyHasTTFBSample(key, domain, name) && s.routeTable.ProxyFailedCount(key, domain, name) == 0 && explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestDelay, bestPrior, hasBestPrior) && s.explorationWorthRisk(key, domain, best, name) {
 				eligible++
 			}
 		}
