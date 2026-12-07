@@ -26,9 +26,7 @@ const (
 	smartExploreMinDamageBudget = 250.0
 	smartExploreDamageFraction  = 0.35
 	// rediscoverEvery is the mature-route cadence in business connections.
-	rediscoverEvery     = 25
-	initialExploreEvery = 5
-	fastExploreEvery    = 2
+	rediscoverEvery = 25
 	// smartReviewAge: a measured node not sampled for this long is reviewed
 	// before the score ranking is consulted. Matches the TTFB aging time.
 	smartReviewAge = 10 * time.Minute
@@ -291,31 +289,11 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 			phase = "doubt"
 		}
 	} else if best != "" {
-		// Keep Beta's coverage- and demand-aware cadence after the initial budget.
-		remaining := len(healthy)
-		if remaining > 12 {
-			remaining = 12
-		}
-		remaining -= s.routeTable.RouteTTFBProxyCount(key, domain)
-		bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
-		bestDelay := proxyURLTestDelay(healthy, best, s.testUrl)
-		eligible := 0
-		for _, p := range healthy {
-			name := p.Name()
-			if name != best && !st.tried[name] && st.inflight[name] == 0 && !s.routeTable.ProxyHasTTFBSample(key, domain, name) && s.routeTable.ProxyFailedCount(key, domain, name) == 0 && explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestDelay, bestPrior, hasBestPrior) && s.explorationWorthRisk(key, domain, best, name) {
-				eligible++
-			}
-		}
-		if remaining > eligible {
-			remaining = eligible
-		}
+		// After the cold trials, a mature route re-explores at one fixed slow
+		// cadence. Coverage of every candidate is not a goal: each trial
+		// spends a whole connection on an unmeasured node, and on routes with
+		// few connections the trials cost more than the nodes they find.
 		every := uint64(rediscoverEvery)
-		if remaining > 0 {
-			every = initialExploreEvery
-			if s.routeTable.ExpectedRouteFutureRequests(key, domain, 30*time.Second) >= float64(remaining*4) {
-				every = fastExploreEvery
-			}
-		}
 		roll = s.routeTable.ShouldExplore(key, domain, every)
 		if roll {
 			challenger = s.selectBusinessChallenger(st, key, domain, best, healthy, false)

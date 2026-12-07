@@ -211,12 +211,6 @@ func TestSimilarPriorFutureDemandAndExplorationRisk(t *testing.T) {
 	if got := rt.RouteFamilyTTFBProxyCount(d2); got != 1 {
 		t.Fatalf("family TTFB proxy count = %d", got)
 	}
-	if got := rt.RouteTTFBProxyCount(k2, d2); got != 0 {
-		t.Fatalf("sibling observation counted as local coverage: %d", got)
-	}
-	if got := rt.RouteTTFBProxyCount(k1, d1); got != 1 {
-		t.Fatalf("local TTFB proxy count = %d, want 1", got)
-	}
 	prior, ok := rt.SimilarTTFBPrior(k2, d2, "eu")
 	if !ok || math.Abs(prior.Mean-200) > .001 {
 		t.Fatalf("similar prior = %+v, %v", prior, ok)
@@ -226,12 +220,6 @@ func TestSimilarPriorFutureDemandAndExplorationRisk(t *testing.T) {
 	}
 	if future := rt.ExpectedFutureRequests(d2, 30*time.Second); future <= 1 || future > 32 {
 		t.Fatalf("future requests = %v", future)
-	}
-	if future := rt.ExpectedRouteFutureRequests(k2, d2, 30*time.Second); future != 1 {
-		t.Fatalf("sibling demand counted as local demand: %v", future)
-	}
-	if future := rt.ExpectedRouteFutureRequests(k1, d1, 30*time.Second); future <= 1 || future > 32 {
-		t.Fatalf("local future requests = %v", future)
 	}
 	rt.UpdateExplorationRegret(k1, d1, "challenger", 100)
 	rt.UpdateExplorationRegret(k1, d1, "challenger", 300)

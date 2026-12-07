@@ -865,48 +865,6 @@ func (rt *RouteTable) similarTTFBPriorLocked(key, domain, proxy string) (TTFBPri
 	return TTFBPrior{Mean: mean, StdDev: stddev, Samples: len(neighbors)}, true
 }
 
-// RouteTTFBProxyCount returns how many proxies have a TTFB observation on
-// this exact route. Sibling observations must not count as local coverage.
-func (rt *RouteTable) RouteTTFBProxyCount(key, domain string) int {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return 0
-	}
-	dc := row.domain(domain)
-	if dc == nil {
-		return 0
-	}
-	count := 0
-	for _, cell := range dc.proxies {
-		if cell.HasTTFBSample {
-			count++
-		}
-	}
-	return count
-}
-
-// ExpectedRouteFutureRequests estimates demand for this exact route when
-// deciding whether to accelerate its own initial exploration.
-func (rt *RouteTable) ExpectedRouteFutureRequests(key, domain string, horizon time.Duration) float64 {
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	row, ok := rt.rows[key]
-	if !ok {
-		return 1
-	}
-	dc := row.domain(domain)
-	if dc == nil {
-		return 1
-	}
-	uses := int64(0)
-	for _, cell := range dc.proxies {
-		uses += cell.UseCount
-	}
-	return expectedRequests(uses, dc.firstUsed, horizon)
-}
-
 // ExpectedFutureRequests estimates near-term demand for sibling routes from
 // their observed request rate. It is used only to budget risk pruning.
 func (rt *RouteTable) ExpectedFutureRequests(domain string, horizon time.Duration) float64 {
