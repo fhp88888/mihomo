@@ -289,8 +289,12 @@ sites (AGENTS.md: simplicity first).
 - **R4 Sensors write only to their own channel.** UDP gets its own setup-latency and failure
   fields, or writes only the UDP best. First-read time stays labelled as first-read, not HTTP TTFB.
 - **R5 Preserve validated exploration structure.** Keep the candidate-cost bound, early business
-  trials from the second connection, two trials, and no extra probes. Any replacement, including
-  UCB or Thompson sampling, is a variant tested against this structure, not a rewrite of it.
+  trials from the second connection, two cold trials, and no extra probes. Any replacement,
+  including UCB or Thompson sampling, is a variant tested against this structure, not a rewrite of
+  it. Amended in Phase 4: the cost bound compares URL-test delay with URL-test delay, and the
+  coverage cadence (every 5th, or 2nd, connection while an eligible candidate is unmeasured) is
+  gone. Mature routes re-explore only at the 25-connection rediscovery cadence. Both changes
+  were measured, not assumed (see Phase 4).
 - **R6 Aging is a loop-gain intervention, not a new subsystem.** If added, uncertainty about
   unserved proxies grows with time. It is implemented as a timestamp and variance on the
   existing cells, and evaluated by whether it shortens the 3-hour recovery without raising
@@ -367,9 +371,27 @@ Each arrow is an existing call site. This reorganises responsibilities and adds 
   - The mature roll's existing review slot now picks the measured node with the oldest
     evidence, once that evidence is at least 10 min old. Before, it took the score runner-up,
     so a node slowed by a past transient was almost never re-measured. This is the 3-hour
-    recovery in the production case. Cadence (25/5/2), cost and risk gates are unchanged (R5).
-  - Not done: aging speed and loss, and UCB/Thompson variants. Measure this minimal version
-    against a degradation-and-recovery scenario first.
+    recovery in the production case. Cadence (25/5/2), cost and risk gates were unchanged by
+    this phase (R5); Phase 4 later changed the cost gate and dropped the 5/2 cadence.
+  - Not done: aging speed and loss, and UCB/Thompson variants.
+  - Validation: see "Phase 3 aging: degradation-and-recovery test" below.
+- **Phase 4 (done, measured on the quick scenario only).** Two coupled exploration changes.
+  - `16218b66`: `explorationCostAllowed` treated a candidate's URL-test delay as a lower bound on
+    its target TTFB. URL-test is a full HTTPS request to another host (300–1,700 ms) while a good
+    first read is about 270 ms, so once the incumbent had a decent TTFB 94% of candidate checks
+    were rejected and most targets stayed on the cold-race winner. The gate now compares URL-test
+    delays with each other and allows a trial when the difference fits the existing damage budget
+    `max(250 ms, 0.35 × incumbent TTFB)`, shared with `explorationWorthRisk`. Candidates passing
+    rose from 6–12% to 49–55%; the top node's byte share fell from 59–82% to 36–40%.
+  - `83224bfb`: with the wider gate nearly every route always had an unmeasured eligible
+    candidate, so the coverage cadence turned about one connection in five into a trial, each
+    spending a whole HTTP/2 connection (about 5.5 requests) on an unmeasured node. Mature routes
+    now use only the 25-connection rediscovery cadence. `RouteTTFBProxyCount` and
+    `ExpectedRouteFutureRequests` went with it. Roll trials fell from 92 to 0 over three rounds,
+    cold trials unchanged.
+  - The second change exists because of the first, so they must be judged together against
+    Beta (the October lesson). The full `advanced-web-loading-bench` comparison of Beta
+    `51a3d06a` and `83224bfb` has not been run yet.
 
 ### Benchmark results (advanced-web-loading-bench, prefer_asn off, 8,640 requests per job)
 
@@ -383,6 +405,14 @@ two cores' fixed-route references and shows host noise.
 | Beta / Phase 2 | 1 | 1.021 | 1.002 | — |
 | Beta / Phase 3 | 4 (round 4 Beta rerun alone) | 0.999 | 1.000–1.009 | 0.962–1.052 |
 | Phase 2 / Phase 3 | 4 | 1.002 | 1.004 | 0.947–1.049 |
+
+`advanced-web-loading-quick` (2,160 requests per job, 2× bandwidth caps; compare only with
+itself):
+
+| Comparison | Rounds | Ratio (overall) | Fixed | Per-round |
+|---|---|---|---|---|
+| Phase 3 / `16218b66` cost gate | 4 | 1.021 | ≤ 0.2% | 1.008–1.047, faster every round |
+| `16218b66` / `83224bfb` cadence | 4 | 1.008 | ≤ 0.7% | 0.987, 1.019, 1.014, 1.014 |
 
 Conclusion: no measurable speed change from any phase; a single round varies by up to ±5% (Beta
 alone spans 6,425–6,979 s on the same scenario). The refactor's gains are structural and in
@@ -410,3 +440,74 @@ results yet.
   your Smart engineering preferences (simplicity, completion-time goal, locate the layer before
   tuning, separate exploration risk, benefit and blame).
 - Repository rules: `AGENTS.md` (simplicity, Alpha sync, no LightGBM, benchmark requirements).
+
+## 8. R1 design: a completion-time objective without classifying connections
+
+### The difficulty
+
+Connections serve different purposes: one API call, an HTTP/2 connection carrying a whole page,
+an idle WebSocket, a paced video stream, a bulk download. Their lifetimes differ by orders of
+magnitude, and most of a long connection's lifetime is idle time that the user or the
+application decides, not the proxy. Rating a proxy by connection completion time would mostly
+measure that idle time. Classifying connections by purpose (port, SNI, ALPN, duration) to correct
+for it is fragile and would be a new subsystem.
+
+### The idea: score the exchange, not the connection
+
+A connection is a sequence of bursts separated by idle gaps. The proxy affects how long each
+burst takes, not how long the connection stays open. For one burst on route `r` through proxy `p`:
+
+```
+cost(p, r) = L(p, r) + S(r) / G(p, r)        (milliseconds)
+```
+
+- `L` is the response latency: the existing first-read TTFB estimate.
+- `G` is the active goodput: bytes per second while data is actually flowing. Beta already
+  measures this. `activeRate` in `tunnel/statistic/tracker.go` (Beta-only code) divides the
+  bytes in 100 ms buckets that carry more than 1 KiB by the number of such buckets, so idle time
+  is already excluded. That is what `MaxDownloadRate`, and therefore `cell.Speed`, means on Beta.
+- `S` is the typical burst size of the route. It belongs to the site, not to the proxy, so it is
+  learned from every proxy that serves the route. This is the only new measurement: `activeRate`
+  counts a new burst whenever bytes arrive after at least one empty bucket (≥ 100 ms idle). At
+  close, `S_c = DownloadTotal / bursts`. The route keeps an EMA of `log(S_c)` (a geometric mean,
+  because burst sizes are heavy-tailed and one large download should not redefine the site).
+
+Why this handles mixed connection purposes without knowing them:
+
+| Traffic | `S(r)` | What decides the cost |
+|---|---|---|
+| API calls, small page resources | small | `L`; throughput barely matters |
+| Bulk download, image or video segments | large | `G` |
+| HTTP/2 page with concurrent streams | the merged burst | both, weighted by the real burst size |
+| Idle WebSocket or keep-alive | idle excluded from bursts and from `G` | lifetime never enters |
+| Paced stream (application-limited) | large, but `G` ≈ the pacing rate on every proxy | the `S/G` term is about equal across proxies and does not discriminate |
+
+The cost is in the goal's unit, so the existing 5% switching margin becomes "5% of expected
+time", and the estimate can be checked directly against OPT (Goodhart: a proxy metric is safe
+only while it can still be compared with the goal).
+
+### Rules carried over
+
+- R1 stays: when `G` is unknown for either proxy, compare on `L` only. An unmeasured throughput
+  never counts as an advantage. `G` keeps the existing `smartDownloadSampleBytes` (32 KiB)
+  threshold.
+- Upload-dominated routes: use the same formula with upload bytes once a route's upload total
+  exceeds its download total. Not needed for the first version.
+- Known bias: `L` is measured on the first burst and includes the proxy handshake, so for long
+  connections it over-weights latency a little. Accept it first; measure before correcting.
+
+### Cost of the change
+
+One counter in `activeRate`, one field in the tracker info, one EMA per domain cell (not per
+proxy), and `calculateScore` replaced by `cost` in ranking, promotion and `Unwrap`. No new
+scheduler, no classification.
+
+### Verification order
+
+1. Offline, before writing code: from an existing full-bench run, compute `cost` per
+   (target, proxy) from the logged TTFB, speed and per-connection bytes, and compare its rank
+   correlation with the fixed-route OPT table against `calculateScore`'s. If it does not rank
+   better offline, stop.
+2. Add only the burst counter and log `S_c`; confirm the per-route values are stable across
+   proxies (it should be a site property).
+3. Switch the objective; full `advanced-web-loading-bench` against the current branch, 5 rounds.
