@@ -130,7 +130,7 @@ func (s *Smart) selectBusinessChallengerWithCooldown(st *businessExplorationStat
 			continue
 		}
 		priorOK := s.explorationWorthRisk(key, domain, best, name)
-		log.Debugln("[SmartExplore] candidate target=%s call=%d proxy=%s delay=%d best_ttfb=%.0f has_best_ttfb=%t cost_ok=%t prior_ok=%t", domain, st.calls, name, explorationURLTestDelay(p, s.testUrl), bestPrior.Mean, hasBestPrior, costOK, priorOK)
+		log.Debugln("[SmartExplore] candidate bucket=%s call=%d proxy=%s delay=%d best_ttfb=%.0f has_best_ttfb=%t cost_ok=%t prior_ok=%t", domain, st.calls, name, explorationURLTestDelay(p, s.testUrl), bestPrior.Mean, hasBestPrior, costOK, priorOK)
 		if !costOK || !priorOK {
 			continue
 		}
@@ -539,7 +539,7 @@ func (s *Smart) shadowProbe(p C.Proxy, m *C.Metadata, key, domain string, hello 
 	start := time.Now()
 	conn, err := p.DialContext(dialCtx, m)
 	if err != nil {
-		log.Debugln("[SmartShadow] target=%s proxy=%s dial failed latency_update=false ttfb_update=false: %v", domain, p.Name(), err)
+		log.Debugln("[SmartShadow] bucket=%s proxy=%s dial failed latency_update=false ttfb_update=false: %v", domain, p.Name(), err)
 		return
 	}
 	defer conn.Close()
@@ -547,7 +547,7 @@ func (s *Smart) shadowProbe(p C.Proxy, m *C.Metadata, key, domain string, hello 
 	defer stop()
 	connect := time.Since(start).Milliseconds()
 	if _, err = conn.Write(hello); err != nil {
-		log.Debugln("[SmartShadow] target=%s proxy=%s write failed latency_update=false ttfb_update=false: %v", domain, p.Name(), err)
+		log.Debugln("[SmartShadow] bucket=%s proxy=%s write failed latency_update=false ttfb_update=false: %v", domain, p.Name(), err)
 		return
 	}
 	var first [1]byte
@@ -556,7 +556,7 @@ func (s *Smart) shadowProbe(p C.Proxy, m *C.Metadata, key, domain string, hello 
 	// A handshake record answers the hello; an alert or anything else is not
 	// a usable first-read sample.
 	if n == 0 || first[0] != 0x16 {
-		log.Debugln("[SmartShadow] target=%s proxy=%s no handshake answer after %dms latency_update=false ttfb_update=false: %v", domain, p.Name(), ttfb, err)
+		log.Debugln("[SmartShadow] bucket=%s proxy=%s no handshake answer after %dms latency_update=false ttfb_update=false: %v", domain, p.Name(), ttfb, err)
 		return
 	}
 	if s.ctx.Err() != nil {
@@ -570,6 +570,6 @@ func (s *Smart) shadowProbe(p C.Proxy, m *C.Metadata, key, domain string, hello 
 	}
 	latencyUpdated := s.recordDialLatency(key, domain, p.Name(), &tcpTimingConn{Conn: conn, tcpConnectTime: timer.Duration()}, connect)
 	s.routeTable.UpdateExplorationTTFB(key, domain, p.Name(), ttfb)
-	log.Debugln("[SmartShadow] target=%s proxy=%s latency=%dms tcp_connect=%dms ttfb=%dms latency_update=%t ttfb_update=true",
+	log.Debugln("[SmartShadow] bucket=%s proxy=%s latency=%dms tcp_connect=%dms ttfb=%dms latency_update=%t ttfb_update=true",
 		domain, p.Name(), connect, timer.Duration().Milliseconds(), ttfb, latencyUpdated)
 }

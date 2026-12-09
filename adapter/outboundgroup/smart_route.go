@@ -107,13 +107,13 @@ func (s *Smart) routeWithBusinessExploration(ctx context.Context, m *C.Metadata,
 	best, capturedBest := decision.incumbent, decision.capturedBest
 	call, trials, roll, phase := decision.call, decision.trials, decision.roll, decision.phase
 	if challenger == nil {
-		log.Debugln("[SmartExplore] decision target=%s call=%d phase=normal cold_trials=%d roll=%t", domain, call, trials, roll)
+		log.Debugln("[SmartExplore] decision bucket=%s call=%d phase=normal cold_trials=%d roll=%t", domain, call, trials, roll)
 		if initial == nil {
 			return s.routeWithoutExploration(ctx, m, key, domain, healthy)
 		}
 		return s.dialReservedOrFallback(ctx, m, key, domain, healthy, initial, capturedBest, false, s.explorationRelease(st, initial.Name()))
 	}
-	log.Debugln("[SmartExplore] decision target=%s call=%d phase=%s proxy=%s incumbent=%s cold_trials=%d roll=%t", domain, call, phase, challenger.Name(), best, trials, roll)
+	log.Debugln("[SmartExplore] decision bucket=%s call=%d phase=%s proxy=%s incumbent=%s cold_trials=%d roll=%t", domain, call, phase, challenger.Name(), best, trials, roll)
 	releaseReservation := s.explorationRelease(st, challenger.Name())
 	release := func() {
 		releaseReservation()
@@ -191,7 +191,7 @@ func (s *Smart) serialTcpConn(ctx context.Context, metadata *C.Metadata, key, do
 		// The challenger already clears the promotion margin on recorded
 		// evidence. It leads this race with the incumbent as fallback, and the
 		// Best label moves only when its served connection confirms the gain.
-		log.Debugln("[SmartTrace] challenger-leads key=%s target=%s best=%s first=%s", key, domain, incumbent, ordered[0].Name())
+		log.Debugln("[SmartTrace] challenger-leads root=%s bucket=%s best=%s first=%s", key, domain, incumbent, ordered[0].Name())
 		return s.raceAndWrapPolicy(ctx, metadata, key, domain, ordered, smartFirstDialWindow, nil, incumbent, ordered[0].Name())
 	}
 	// The leader dials alone for a fixed window; the remaining candidates then
@@ -329,7 +329,7 @@ func (s *Smart) raceAndWrapPolicy(ctx context.Context, metadata *C.Metadata, key
 		// confirms the gain at close.
 		func(proxy C.Proxy, connectTime int64) {
 			tag := staggerTag(ordered, proxy.Name(), bestName)
-			log.Infoln("[Smart] route key=%s target=%s routed via %s (%dms, %s)", key, domain, proxy.Name(), connectTime, tag)
+			log.Infoln("[Smart] route root=%s bucket=%s routed via %s (%dms, %s)", key, domain, proxy.Name(), connectTime, tag)
 			s.routeTable.IncrementUseCount(key, domain, proxy.Name())
 			if bestName != "" && (challenger != "" || proxy.Name() == bestName) {
 				s.routeTable.SetTCPProbed(key, domain)
@@ -554,11 +554,11 @@ func (s *Smart) dialTCP(ctx context.Context, proxy C.Proxy, metadata *C.Metadata
 	}
 	if err != nil {
 		if errors.Is(err, iface.ErrIfaceNotFound) {
-			log.Debugln("[Smart] route key=%s dial %s failed after %dms: local interface failure: %v",
+			log.Debugln("[Smart] route root=%s dial %s failed after %dms: local interface failure: %v",
 				key, proxy.Name(), connectTime, err)
 			return nil, connectTime, err
 		}
-		log.Debugln("[Smart] route key=%s dial %s failed after %dms: %v",
+		log.Debugln("[Smart] route root=%s dial %s failed after %dms: %v",
 			key, proxy.Name(), connectTime, err)
 		if !tunnel.ShouldStopRetry(err) && !errors.Is(err, context.Canceled) {
 			s.deferFailure(key, routeDomain(metadata), proxy.Name(), false, 1.0)
@@ -744,7 +744,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			}
 			s.deferFailure(key, domain, proxy.Name(), false, penalty)
 			s.trace.update(func(data *smartTraceSummary) { data.failures++ })
-			log.Debugln("[Smart] first-read-failed key=%s target=%s proxy=%s elapsed=%dms penalty=%.1f err=%v",
+			log.Debugln("[Smart] first-read-failed root=%s bucket=%s proxy=%s elapsed=%dms penalty=%.1f err=%v",
 				key, domain, proxy.Name(), connectTime+time.Since(start).Milliseconds(), penalty, err)
 			return
 		}
@@ -760,7 +760,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			s.confirmStalled(targetHost(metadata), proxy.Name(), dialStarted, time.Now())
 		}
 		s.trace.update(func(data *smartTraceSummary) { data.ttfbMS = append(data.ttfbMS, ttfb) })
-		log.Infoln("[Smart] established key=%s target=%s proxy=%s latency=%dms tcp_connect=%dms ttfb=%dms",
+		log.Infoln("[Smart] established root=%s bucket=%s proxy=%s latency=%dms tcp_connect=%dms ttfb=%dms",
 			key, domain, proxy.Name(), connectTime, tcpConnectTime.Milliseconds(), ttfb)
 		if s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 			return
@@ -775,7 +775,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 			if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(ttfb), connectionID, false, time.Now()) {
 				s.disableDoubtNode(metadata, proxy.Name())
 				s.trace.update(func(data *smartTraceSummary) { data.doubt++ })
-				log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=ttfb actual=%dms", domain, proxy.Name(), ttfb)
+				log.Infoln("[SmartDoubt] raised bucket=%s proxy=%s reason=ttfb actual=%dms", domain, proxy.Name(), ttfb)
 			}
 		}
 		// Keep exploration cost learning; promotion waits for close and compares
@@ -820,7 +820,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 				} else {
 					s.routeTable.UpdateSpeed(key, domain, proxy.Name(), float64(speed))
 				}
-				log.Debugln("[SmartTrace] close-speed key=%s target=%s proxy=%s speed=%dB/s", key, domain, proxy.Name(), speed)
+				log.Debugln("[SmartTrace] close-speed root=%s bucket=%s proxy=%s speed=%dB/s", key, domain, proxy.Name(), speed)
 			}
 
 			if trackerConn, ok := tracker.(net.Conn); ok {
@@ -844,7 +844,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 				if s.routeTable.ObserveDoubt(key, domain, proxy.Name(), float64(download), connectionID, true, time.Now()) {
 					s.disableDoubtNode(metadata, proxy.Name())
 					s.trace.update(func(data *smartTraceSummary) { data.doubt++ })
-					log.Infoln("[SmartDoubt] raised target=%s proxy=%s reason=download actual=%dB/s", domain, proxy.Name(), download)
+					log.Infoln("[SmartDoubt] raised bucket=%s proxy=%s reason=download actual=%dB/s", domain, proxy.Name(), download)
 				}
 
 			}
@@ -853,7 +853,7 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 
 		if sampled && challenger != "" && incumbent != "" && proxy.Name() != incumbent && (s.ctx == nil || s.ctx.Err() == nil) && !s.nodeBlocked(targetHost(metadata), proxy.Name()) {
 			candidateScore, bestScore, promoted := s.routeTable.PromoteConnectionScore(key, domain, incumbent, proxy.Name(), doubtBaseline.Generation, scoreSample)
-			log.Infoln("[SmartScore] target=%s challenger=%s incumbent=%s ttfb=%d speed=%.0f has_speed=%t has_loss=%t candidate_score=%.6f best_score=%.6f promoted=%t", domain, proxy.Name(), incumbent, firstRead, scoreSample.Speed, scoreSample.HasSpeed, scoreSample.HasPkgLoss, candidateScore, bestScore, promoted)
+			log.Infoln("[SmartScore] bucket=%s challenger=%s incumbent=%s ttfb=%d speed=%.0f has_speed=%t has_loss=%t candidate_score=%.6f best_score=%.6f promoted=%t", domain, proxy.Name(), incumbent, firstRead, scoreSample.Speed, scoreSample.HasSpeed, scoreSample.HasPkgLoss, candidateScore, bestScore, promoted)
 		}
 
 		// A terminal first read has already been classified above. Only a
@@ -895,7 +895,7 @@ func (s *Smart) checkResetByPeer(key, domain, proxyName string, readErr error) {
 		return
 	}
 	s.deferFailure(key, domain, proxyName, false, 0.4)
-	log.Debugln("[Smart] RST pending-failure key=%s proxy=%s err=%v", key, proxyName, readErr)
+	log.Debugln("[Smart] RST pending-failure root=%s proxy=%s err=%v", key, proxyName, readErr)
 }
 
 // checkEarlyDeath penalizes a proxy when a connection failed before its first
@@ -918,7 +918,7 @@ func (s *Smart) checkEarlyDeath(key, domain, proxyName string, readErr error, fi
 		}
 	}
 	s.deferFailure(key, domain, proxyName, false, 0.8)
-	log.Debugln("[Smart] EARLY-DEATH pending-failure key=%s proxy=%s firstReadLat=%dms err=%v",
+	log.Debugln("[Smart] EARLY-DEATH pending-failure root=%s proxy=%s firstReadLat=%dms err=%v",
 		key, proxyName, firstReadLatencyMs, readErr)
 }
 
@@ -990,7 +990,7 @@ func (s *Smart) udpRoute(ctx context.Context, metadata *C.Metadata) (C.PacketCon
 					return nil, err
 				}
 				if errors.Is(err, iface.ErrIfaceNotFound) {
-					log.Debugln("[Smart] UDP route key=%s target=%s proxy=%s local interface failure: %v",
+					log.Debugln("[Smart] UDP route root=%s bucket=%s proxy=%s local interface failure: %v",
 						key, domain, bestName, err)
 				} else if !errors.Is(err, errSmartAccessTrial) {
 					s.deferFailure(key, domain, bestName, true, 1.0)

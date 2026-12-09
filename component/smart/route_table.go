@@ -353,7 +353,7 @@ func (rt *RouteTable) getOrCreateRow(key string) *rowEntry {
 	rt.rows[key] = row
 	rt.lruOrder = append(rt.lruOrder, key)
 	rt.tableDirty = true
-	log.Debugln("[Smart] LRU create key=%s size=%d capacity=%d", key, len(rt.rows), rt.maxRows)
+	log.Debugln("[Smart] LRU create root=%s size=%d capacity=%d", key, len(rt.rows), rt.maxRows)
 	return row
 }
 
