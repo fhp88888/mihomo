@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
@@ -233,5 +235,52 @@ func TestRouteOrderLetsFirstReadOnlyChallengerLead(t *testing.T) {
 	ordered, incumbent := s.routeOrder(key, domain, []C.Proxy{a, b})
 	if incumbent != "a" || ordered[0].Name() != "b" || len(ordered) != 2 {
 		t.Fatalf("faster first-read challenger did not lead: %v incumbent=%q", namesOf(ordered), incumbent)
+	}
+}
+
+// A dial that reuses an idle multiplexed session (AnyTLS, smux) returns at
+// once without a TCP connect; it says nothing about the path to the node and
+// must not enter the latency estimate. A dial that opens a new TCP connection
+// through the dialer still does.
+func TestDialLatencyRecordedOnlyForNewTCPConnections(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	reused := &stubProxy{name: "reused", dial: func(context.Context, *C.Metadata) (C.Conn, error) { return &stubConn{}, nil }}
+	fresh := &stubProxy{name: "fresh"}
+	fresh.dial = func(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+		c, err := dialer.DialContext(ctx, "tcp", ln.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return outbound.NewConn(c, fresh), nil
+	}
+	s := shadowTestSmart(t, reused, fresh)
+	rt := s.routeTable
+	m := &C.Metadata{Host: "www.example.test", DstPort: 8080, NetWork: C.TCP}
+	key, domain := routeKey(m), routeDomain(m)
+	for _, p := range []C.Proxy{reused, fresh} {
+		conn, err := s.dialBusinessRoute(context.Background(), m, key, domain, p, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	if _, a := routeAttrs(t, rt, key, domain, "reused"); a.Latency != 0 {
+		t.Fatalf("reused session recorded latency %dms", a.Latency)
+	}
+	if _, a := routeAttrs(t, rt, key, domain, "fresh"); a.Latency == 0 {
+		t.Fatal("a new TCP connection recorded no latency")
 	}
 }

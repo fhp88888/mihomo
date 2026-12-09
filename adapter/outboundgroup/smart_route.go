@@ -317,9 +317,9 @@ func (s *Smart) raceAndWrapPolicy(ctx context.Context, metadata *C.Metadata, key
 			return s.dialTCP(dialCtx, proxy, metadata, key)
 		},
 		// onConnect: successful dials (winner + late successful losers) each
-		// contribute a latency sample.
-		func(proxyName string, connectTime int64) {
-			s.routeTable.UpdateLatency(key, domain, proxyName, connectTime)
+		// contribute a latency sample when they opened a new connection.
+		func(proxyName string, conn C.Conn, connectTime int64) {
+			s.recordDialLatency(key, domain, proxyName, conn, connectTime)
 		},
 		// onFail: dialTCP already handles pending failure evidence, so
 		// the race has nothing to add for failures.
@@ -372,7 +372,7 @@ func staggerTag(ordered []C.Proxy, winnerName, bestName string) string {
 func raceStaggered(ctx context.Context, ordered []C.Proxy, wg *sync.WaitGroup,
 	firstStagger time.Duration,
 	dial func(context.Context, C.Proxy) (C.Conn, int64, error),
-	onConnect func(proxyName string, connectTime int64),
+	onConnect func(proxyName string, conn C.Conn, connectTime int64),
 	onFail func(proxy C.Proxy, err error),
 	onWinner func(proxy C.Proxy, connectTime int64),
 ) (C.Proxy, C.Conn, int64, error) {
@@ -417,7 +417,7 @@ func raceStaggered(ctx context.Context, ordered []C.Proxy, wg *sync.WaitGroup,
 		for i := 0; i < n; i++ {
 			result := <-results
 			if result.err == nil && result.conn != nil {
-				onConnect(result.proxy.Name(), result.connectTime)
+				onConnect(result.proxy.Name(), result.conn, result.connectTime)
 				result.conn.Close()
 			}
 		}
@@ -471,7 +471,7 @@ func raceStaggered(ctx context.Context, ordered []C.Proxy, wg *sync.WaitGroup,
 				result.err = errors.New("proxy dial returned nil connection without error")
 			}
 			if result.err == nil {
-				onConnect(result.proxy.Name(), result.connectTime)
+				onConnect(result.proxy.Name(), result.conn, result.connectTime)
 				if onWinner != nil {
 					onWinner(result.proxy, result.connectTime)
 				}
@@ -577,6 +577,21 @@ func (s *Smart) dialTCP(ctx context.Context, proxy C.Proxy, metadata *C.Metadata
 	return conn, connectTime, nil
 }
 
+// recordDialLatency records a dial as client-to-proxy latency only when the
+// dial opened a new TCP connection to the node. A multiplexing protocol
+// (AnyTLS, smux, ...) that opens a stream on an idle session returns in about
+// 1 ms without touching the network; that measures nothing about the path to
+// the node. QUIC-based nodes connect over UDP and never fill the TCP timer, so
+// they contribute no dial latency either.
+// It reports whether the sample was recorded.
+func (s *Smart) recordDialLatency(key, domain, proxy string, conn C.Conn, latency int64) bool {
+	if tc, ok := conn.(*tcpTimingConn); ok && tc.tcpConnectTime <= 0 {
+		return false
+	}
+	s.routeTable.UpdateLatency(key, domain, proxy, latency)
+	return true
+}
+
 // dialAndWrap dials a known proxy and wraps the connection for metrics collection.
 func (s *Smart) dialAndWrap(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, key, domain string) (C.Conn, error) {
 	conn, connectTime, err := s.dialTCP(ctx, proxy, metadata, key)
@@ -586,7 +601,7 @@ func (s *Smart) dialAndWrap(ctx context.Context, proxy C.Proxy, metadata *C.Meta
 
 	// A manual selection still contributes real measurements, but it is the
 	// user's choice, not a learned best, so it never writes the route's Best.
-	s.routeTable.UpdateLatency(key, domain, proxy.Name(), connectTime)
+	s.recordDialLatency(key, domain, proxy.Name(), conn, connectTime)
 	s.routeTable.IncrementUseCount(key, domain, proxy.Name())
 
 	return s.wrapTCPConn(conn, proxy, metadata, connectTime), nil
@@ -597,7 +612,7 @@ func (s *Smart) dialBusinessRoute(ctx context.Context, m *C.Metadata, key, domai
 	if err != nil {
 		return nil, err
 	}
-	s.routeTable.UpdateLatency(key, domain, p.Name(), latency)
+	s.recordDialLatency(key, domain, p.Name(), conn, latency)
 	s.routeTable.IncrementUseCount(key, domain, p.Name())
 	if !trial || incumbent == "" {
 		s.routeTable.PromoteTCPBestAfterFallback(key, domain, incumbent, p.Name())

@@ -806,7 +806,7 @@ func TestRaceStaggeredRejectsNilConnectionWinner(t *testing.T) {
 	failed := false
 	winner, conn, _, err := raceStaggered(context.Background(), []C.Proxy{proxy}, nil, 0,
 		func(context.Context, C.Proxy) (C.Conn, int64, error) { return nil, 1, nil },
-		func(string, int64) { t.Fatal("nil connection was recorded as connected") },
+		func(string, C.Conn, int64) { t.Fatal("nil connection was recorded as connected") },
 		func(C.Proxy, error) { failed = true },
 		func(C.Proxy, int64) { t.Fatal("nil connection was selected as winner") },
 	)
