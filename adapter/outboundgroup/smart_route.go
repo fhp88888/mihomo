@@ -233,8 +233,24 @@ func (s *Smart) routeOrder(key, domain string, proxies []C.Proxy) ([]C.Proxy, st
 	if incumbent == nil {
 		return ranked, ""
 	}
-	if len(ranked) > 0 && ranked[0].Name() != name && s.routeTable.ChallengerClearsMargin(key, domain, name, ranked[0].Name()) {
-		return ranked, name
+	// RankByScore credits a measured speed one-sidedly, so the incumbent can
+	// rank first while a node with only first-read evidence (a shadow probe)
+	// clears the comparable margin. Consult the margin for every ranked
+	// challenger; the first that clears it leads.
+	// Without first-read evidence the incumbent has nothing to compare, so only
+	// the top-ranked node is considered, as before.
+	consider := ranked
+	if !s.routeTable.ProxyHasTTFBSample(key, domain, name) && len(ranked) > 1 {
+		consider = ranked[:1]
+	}
+	for i, p := range consider {
+		if p.Name() != name && s.routeTable.ChallengerClearsMargin(key, domain, name, p.Name()) {
+			ordered := make([]C.Proxy, 0, len(ranked))
+			ordered = append(ordered, p)
+			ordered = append(ordered, ranked[:i]...)
+			ordered = append(ordered, ranked[i+1:]...)
+			return ordered, name
+		}
 	}
 	ordered := make([]C.Proxy, 0, len(ranked)+1)
 	ordered = append(ordered, incumbent)
@@ -683,7 +699,12 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 	var firstWriteElapsed atomic.Int64
 	var closing atomic.Bool
 	needsHandshake := N.NeedHandshake(c)
-	c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+	shadow := s.shadowEligible(metadata)
+	c = callback.NewFirstWriteDataCallBackConn(c, func(b []byte) {
+		if shadow && replaySafeClientHello(b) {
+			s.startShadowProbes(metadata, key, domain, proxy.Name(), append([]byte(nil), b...))
+		}
+	}, func(err error) {
 		if err == nil {
 			firstWriteElapsed.Store(int64(time.Since(start)) + 1)
 		} else if needsHandshake {

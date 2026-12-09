@@ -69,6 +69,7 @@ type Smart struct {
 	explorationMu     sync.Mutex
 	explorationRoutes map[explorationRouteKey]*businessExplorationState
 	doubtTrials       []time.Time // group-wide business exploration budget
+	shadowInflight    int         // running shadow probes, guarded by explorationMu
 	lossSampler       tcpstats.LossSampler
 	failureTracker    smartFailureTracker
 	trace             smartTraceWindow

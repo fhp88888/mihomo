@@ -1,6 +1,7 @@
 package outboundgroup
 
 import (
+	"context"
 	"math"
 	"sort"
 	"sync"
@@ -41,6 +42,8 @@ type businessExplorationState struct {
 	tried             map[string]bool
 	doubtTried        map[string]time.Time
 	inflight          map[string]int
+	shadowed          map[string]time.Time // shadow probe start per node
+	tls               bool                 // a replay-safe ClientHello was seen
 	last              time.Time
 }
 
@@ -275,7 +278,8 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 			s.doubtTrials = append(s.doubtTrials, now)
 		}
 	}
-	cold := challenger == nil && call >= 2 && st.coldTrials < 2 && (capturedBest == "" || best != "")
+	// Shadow probes replace cold business trials on routes that carry TLS.
+	cold := !st.tls && challenger == nil && call >= 2 && st.coldTrials < 2 && (capturedBest == "" || best != "")
 	if cold {
 		challenger = s.selectBusinessChallenger(st, key, domain, best, healthy, true)
 	}
@@ -364,3 +368,203 @@ func (c *explorationReservationConn) Close() error {
 
 // Preserve protocol metadata through the lifecycle-only wrapper.
 func (c *explorationReservationConn) Upstream() any { return c.Conn }
+
+// ── Shadow probes ───────────────────────────────────────────
+//
+// A cold business trial spends a whole client connection (on HTTP/2, a page's
+// worth of requests) on an unmeasured node. A shadow probe measures the same
+// first-read TTFB without that cost: the client's TLS ClientHello is copied to
+// up to smartShadowPerConn candidates, timed to the first byte of the server's
+// answer, and closed. The node protocol (SS, Trojan, VLESS, Reality, ...) is
+// below this layer: Smart only writes the client's own bytes into the tunnel
+// that proxy.DialContext returns. A measured node takes traffic only through
+// the normal route order and close-time promotion.
+
+const (
+	smartShadowPerConn  = 2
+	smartShadowInflight = 8 // per Smart group
+	smartShadowTimeout  = 5 * time.Second
+	smartShadowRetry    = 10 * time.Minute // per route and node, success or not
+)
+
+// shadowEligible: HTTPS business traffic of an automatic route. The first
+// write must still prove itself a replay-safe ClientHello.
+func (s *Smart) shadowEligible(m *C.Metadata) bool {
+	return m.DstPort == 443 && m.Type != C.INNER && s.selected == ""
+}
+
+// replaySafeClientHello accepts exactly one complete TLS ClientHello record
+// without the early_data extension, so a copy can never replay application
+// data. Anything else (plain HTTP, split or trailing records, 0-RTT) is refused.
+func replaySafeClientHello(b []byte) bool {
+	if len(b) < 9 || b[0] != 0x16 || b[1] != 3 {
+		return false
+	}
+	if 5+(int(b[3])<<8|int(b[4])) != len(b) {
+		return false
+	}
+	h := b[5:]
+	if h[0] != 1 || 4+(int(h[1])<<16|int(h[2])<<8|int(h[3])) != len(h) {
+		return false
+	}
+	p := h[4:]
+	skip := func(n int) bool {
+		if len(p) < n {
+			return false
+		}
+		p = p[n:]
+		return true
+	}
+	vec := func(lenBytes int) bool {
+		if len(p) < lenBytes {
+			return false
+		}
+		n := 0
+		for i := 0; i < lenBytes; i++ {
+			n = n<<8 | int(p[i])
+		}
+		return skip(lenBytes + n)
+	}
+	if !skip(2+32) || !vec(1) || !vec(2) || !vec(1) {
+		return false
+	}
+	if len(p) == 0 {
+		return true
+	}
+	if len(p) < 2 || 2+(int(p[0])<<8|int(p[1])) != len(p) {
+		return false
+	}
+	p = p[2:]
+	for len(p) >= 4 {
+		typ, n := int(p[0])<<8|int(p[1]), int(p[2])<<8|int(p[3])
+		if typ == 42 { // early_data
+			return false
+		}
+		if !skip(4 + n) {
+			return false
+		}
+	}
+	return len(p) == 0
+}
+
+// shadowCandidates reserves up to smartShadowPerConn unmeasured nodes in
+// URL-test order that pass the existing exploration cost gate.
+func (s *Smart) shadowCandidates(m *C.Metadata, key, domain, serving string) []C.Proxy {
+	ps := s.responseCandidates(m, s.GetProxies(false), false)
+	ordered := make([]C.Proxy, 0, len(ps))
+	for _, p := range ps {
+		if p.AliveForTestUrl(s.testUrl) {
+			ordered = append(ordered, p)
+		}
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return explorationURLTestDelay(ordered[i], s.testUrl) < explorationURLTestDelay(ordered[j], s.testUrl)
+	})
+	best, _ := s.routeTable.GetBestProxy(key, domain)
+	bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
+	bestDelay := proxyURLTestDelay(ordered, best, s.testUrl)
+	now := time.Now()
+
+	s.explorationMu.Lock()
+	defer s.explorationMu.Unlock()
+	st := s.explorationRoutes[explorationRouteKey{key, domain}]
+	if st == nil {
+		return nil
+	}
+	st.tls = true
+	if st.shadowed == nil {
+		st.shadowed = map[string]time.Time{}
+	}
+	var out []C.Proxy
+	for _, p := range ordered {
+		if len(out) == smartShadowPerConn || s.shadowInflight >= smartShadowInflight {
+			break
+		}
+		name := p.Name()
+		if name == serving || now.Sub(st.shadowed[name]) < smartShadowRetry ||
+			s.routeTable.ProxyHasTTFBSample(key, domain, name) || s.routeTable.ProxyFailedCount(key, domain, name) > 0 ||
+			!explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestDelay, bestPrior, hasBestPrior) {
+			continue
+		}
+		st.shadowed[name] = now
+		s.shadowInflight++
+		out = append(out, p)
+	}
+	return out
+}
+
+// startShadowProbes copies hello (already validated) to reserved candidates.
+// It returns at once: selection reads host status, so it must not delay the
+// client's first write.
+func (s *Smart) startShadowProbes(m *C.Metadata, key, domain, serving string, hello []byte) {
+	s.responseMu.Lock()
+	if s.responseClosed || s.ctx == nil || s.ctx.Err() != nil {
+		s.responseMu.Unlock()
+		return
+	}
+	s.responseWG.Add(1)
+	s.responseMu.Unlock()
+	m = m.Clone()
+	go func() {
+		defer s.responseWG.Done()
+		var wg sync.WaitGroup
+		for _, p := range s.shadowCandidates(m, key, domain, serving) {
+			wg.Add(1)
+			go func(p C.Proxy) {
+				defer wg.Done()
+				defer s.finishShadow()
+				s.shadowProbe(p, m.Clone(), key, domain, hello)
+			}(p)
+		}
+		wg.Wait()
+	}()
+}
+
+func (s *Smart) finishShadow() {
+	s.explorationMu.Lock()
+	s.shadowInflight--
+	s.explorationMu.Unlock()
+}
+
+// shadowProbe times dial start to the first byte answering the ClientHello,
+// the same span a business connection reports as TTFB. Failures are not
+// evidence against the node: the probe may race the target's own limits.
+func (s *Smart) shadowProbe(p C.Proxy, m *C.Metadata, key, domain string, hello []byte) {
+	ctx, cancel := context.WithTimeout(s.ctx, smartShadowTimeout)
+	defer cancel()
+	start := time.Now()
+	conn, err := p.DialContext(ctx, m)
+	if err != nil {
+		log.Debugln("[SmartShadow] target=%s proxy=%s dial failed: %v", domain, p.Name(), err)
+		return
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	connect := time.Since(start).Milliseconds()
+	if _, err = conn.Write(hello); err != nil {
+		log.Debugln("[SmartShadow] target=%s proxy=%s write failed: %v", domain, p.Name(), err)
+		return
+	}
+	var first [1]byte
+	n, err := conn.Read(first[:])
+	ttfb := time.Since(start).Milliseconds()
+	// A handshake record answers the hello; an alert or anything else is not
+	// a usable first-read sample.
+	if n == 0 || first[0] != 0x16 {
+		log.Debugln("[SmartShadow] target=%s proxy=%s no handshake answer after %dms: %v", domain, p.Name(), ttfb, err)
+		return
+	}
+	if s.ctx.Err() != nil {
+		return
+	}
+	if connect < 1 {
+		connect = 1
+	}
+	if ttfb < 1 {
+		ttfb = 1
+	}
+	s.routeTable.UpdateLatency(key, domain, p.Name(), connect)
+	s.routeTable.UpdateExplorationTTFB(key, domain, p.Name(), ttfb)
+	log.Debugln("[SmartShadow] target=%s proxy=%s latency=%dms ttfb=%dms", domain, p.Name(), connect, ttfb)
+}
