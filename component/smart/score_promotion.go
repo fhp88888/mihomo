@@ -77,6 +77,69 @@ func (rt *RouteTable) ChallengerClearsMargin(key, domain, incumbent, challenger 
 	if candidate == nil || !candidate.HasTTFBSample {
 		return false
 	}
+	// On a bulk bucket a connection's time is mostly transfer, so first-read
+	// evidence alone says little about the challenger. Against an incumbent
+	// with a measured speed it cannot claim an advantage.
+	if dc.bulk && best.HasSpeedSample && !candidate.HasSpeedSample {
+		return false
+	}
 	candidateScore, bestScore := comparableScores(candidate, best, true, true)
 	return candidateScore > scorePromotionRatio*bestScore
+}
+
+// BulkTransferBytes marks a connection whose time is dominated by transfer:
+// at 10 Mbps it takes about 1.7 s, against a first byte of a few hundred ms.
+const BulkTransferBytes = 2 << 20
+
+// NoteBulkTransfer records that a served connection on this bucket downloaded
+// at least BulkTransferBytes. The mark is runtime only.
+func (rt *RouteTable) NoteBulkTransfer(key, domain string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	row := rt.rows[key]
+	if row == nil {
+		return
+	}
+	if dc := row.domain(domain); dc != nil {
+		dc.bulk = true
+	}
+}
+
+// BulkBestMeasured reports whether the bucket is bulk and best has a measured
+// speed on it, so a speed trial has something to compare with.
+func (rt *RouteTable) BulkBestMeasured(key, domain, best string) bool {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	cell := rt.cellLocked(key, domain, best)
+	return cell != nil && cell.HasSpeedSample && rt.rows[key].domain(domain).bulk
+}
+
+// ProxyHasSpeedSample reports whether proxy has a speed sample on the bucket.
+func (rt *RouteTable) ProxyHasSpeedSample(key, domain, proxy string) bool {
+	_, ok := rt.ProxySpeed(key, domain, proxy)
+	return ok
+}
+
+// ProxySpeed returns proxy's speed EMA on the bucket, if it has a sample.
+func (rt *RouteTable) ProxySpeed(key, domain, proxy string) (float64, bool) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	cell := rt.cellLocked(key, domain, proxy)
+	if cell == nil || !cell.HasSpeedSample {
+		return 0, false
+	}
+	return cell.Speed, true
+}
+
+// cellLocked returns the bucket's cell for proxy, or nil. Caller holds rt.mu.
+func (rt *RouteTable) cellLocked(key, domain, proxy string) *proxyCell {
+	row := rt.rows[key]
+	if row == nil {
+		return nil
+	}
+	dc := row.domain(domain)
+	if dc == nil {
+		return nil
+	}
+	return dc.proxies[proxy]
 }

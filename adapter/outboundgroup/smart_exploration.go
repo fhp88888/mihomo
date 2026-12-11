@@ -45,7 +45,65 @@ type businessExplorationState struct {
 	inflight          map[string]int
 	shadowed          map[string]time.Time // shadow probe start per node
 	tls               bool                 // a replay-safe ClientHello was seen
-	last              time.Time
+	// Bulk speed-trial chain for the current Best (see finishBulkTrial).
+	bulkChainBest   string
+	bulkDamage      float64 // measured trial loss, in incumbent-connection units
+	bulkTrialActive bool
+	bulkChainDone   bool
+	last            time.Time
+}
+
+// smartBulkTrialBudget bounds the measured loss one Best's speed-trial chain
+// may spend, in units of one incumbent bulk connection.
+const smartBulkTrialBudget = 1.0
+
+// finishBulkTrial settles a bulk speed trial after its connection closed and
+// promotion was decided. A promoted trial starts a new chain at the next plan.
+// A losing trial charges its measured loss: a trial on a node about as fast as
+// the incumbent cost little and the chain continues; the chain stops once the
+// losses reach one incumbent connection, or when the trial measured no speed.
+func (s *Smart) finishBulkTrial(st *businessExplorationState, key, domain, incumbent, trial string) {
+	s.explorationMu.Lock()
+	defer s.explorationMu.Unlock()
+	st.bulkTrialActive = false
+	if st.bulkChainBest != incumbent {
+		return
+	}
+	if current, _ := s.routeTable.GetBestProxy(key, domain); current != incumbent {
+		return
+	}
+	incumbentSpeed, incumbentOK := s.routeTable.ProxySpeed(key, domain, incumbent)
+	trialSpeed, trialOK := s.routeTable.ProxySpeed(key, domain, trial)
+	if !incumbentOK || !trialOK || trialSpeed <= 0 {
+		st.bulkChainDone = true
+		return
+	}
+	st.bulkDamage += math.Max(0, incumbentSpeed/trialSpeed-1)
+	st.bulkChainDone = st.bulkDamage >= smartBulkTrialBudget
+	log.Debugln("[SmartExplore] bulk-trial bucket=%s incumbent=%s trial=%s damage=%.2f done=%t", domain, incumbent, trial, st.bulkDamage, st.bulkChainDone)
+}
+
+// Caller holds explorationMu. selectBulkSpeedChallenger picks, among eligible
+// nodes without a speed sample on this bucket, the one the bucket's own
+// evidence ranks first: first-read evidence measures the path to this target,
+// URL-test only orders nodes this bucket has never seen.
+func (s *Smart) selectBulkSpeedChallenger(st *businessExplorationState, key, domain, best string, ps []C.Proxy) C.Proxy {
+	bestPrior, hasBestPrior := s.routeTable.ProxyTTFBPrior(key, domain, best)
+	bestDelay := proxyURLTestDelay(ps, best, s.testUrl)
+	eligible := make([]C.Proxy, 0, len(ps))
+	for _, p := range ps {
+		name := p.Name()
+		if name == best || st.inflight[name] > 0 || !p.AliveForTestUrl(s.testUrl) ||
+			s.routeTable.ProxyFailedCount(key, domain, name) > 0 || s.routeTable.ProxyHasSpeedSample(key, domain, name) ||
+			!explorationCostAllowed(explorationURLTestDelay(p, s.testUrl), bestDelay, bestPrior, hasBestPrior) {
+			continue
+		}
+		eligible = append(eligible, p)
+	}
+	if ranked := s.rankCandidates(key, domain, eligible, nil); len(ranked) > 0 {
+		return ranked[0]
+	}
+	return nil
 }
 
 // explorationDecision carries a reserved choice; routing owns the actual dial.
@@ -279,6 +337,22 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 			s.doubtTrials = append(s.doubtTrials, now)
 		}
 	}
+	// A bulk bucket cannot compare speed through first-read evidence, so a Best
+	// with a measured speed runs a chain of speed trials, one at a time, until
+	// a trial is promoted (a new chain starts) or the measured losses reach the
+	// budget (finishBulkTrial).
+	bulkTrial := false
+	if challenger == nil && best != "" && !st.bulkTrialActive && s.routeTable.BulkBestMeasured(key, domain, best) {
+		if st.bulkChainBest != best {
+			st.bulkChainBest, st.bulkDamage, st.bulkChainDone = best, 0, false
+		}
+		if !st.bulkChainDone {
+			if p := s.selectBulkSpeedChallenger(st, key, domain, best, healthy); p != nil {
+				challenger, bulkTrial = p, true
+				st.bulkTrialActive = true
+			}
+		}
+	}
 	// Shadow probes replace cold business trials on routes that carry TLS.
 	cold := !st.tls && challenger == nil && call >= 2 && st.coldTrials < 2 && (capturedBest == "" || best != "")
 	if cold {
@@ -290,6 +364,8 @@ func (s *Smart) planBusinessExploration(key, domain string, healthy []C.Proxy) e
 		if cold {
 			phase = "cold"
 			st.coldTrials++
+		} else if bulkTrial {
+			phase = "bulk"
 		} else {
 			phase = "doubt"
 		}

@@ -136,6 +136,28 @@ func TestSmartChallengerMarginIgnoresOneSidedSpeed(t *testing.T) {
 	}
 }
 
+// On a bulk bucket a first-read advantage alone does not move traffic away
+// from an incumbent whose speed is measured; elsewhere it still does.
+func TestSmartChallengerMarginBulkNeedsSpeed(t *testing.T) {
+	rt := smart.NewRouteTable(10)
+	key, domain := "k", "d"
+	rt.SetBestProxyAndTCPProbed(key, domain, "a")
+	rt.UpdateTTFB(key, domain, "a", 300)
+	rt.UpdateSpeed(key, domain, "a", 1024*1024)
+	rt.UpdateTTFB(key, domain, "b", 100)
+	if !rt.ChallengerClearsMargin(key, domain, "a", "b") {
+		t.Fatal("first-read advantage ignored before any bulk transfer")
+	}
+	rt.NoteBulkTransfer(key, domain)
+	if rt.ChallengerClearsMargin(key, domain, "a", "b") {
+		t.Fatal("first-read-only challenger cleared the margin on a bulk bucket")
+	}
+	rt.UpdateSpeed(key, domain, "b", 1024*1024)
+	if !rt.ChallengerClearsMargin(key, domain, "a", "b") {
+		t.Fatal("measured challenger lost a comparable advantage on a bulk bucket")
+	}
+}
+
 // The review slot measures the node with the oldest evidence before the
 // runner-up by score, so a node slowed by a past transient is re-measured.
 func TestSmartReviewPrefersStaleEvidence(t *testing.T) {

@@ -213,6 +213,7 @@ type domainCell struct {
 	lastUsed        int64 // last observed activity
 	firstUsed       int64 // first observation in this process
 	udpEvaluatedAt  int64 // last time UDP best was evaluated, not merely reused
+	bulk            bool  // a served connection downloaded at least BulkTransferBytes
 	proxies         map[string]*proxyCell
 	// Observation LRU; current TCP and UDP bests are protected on eviction.
 	proxyOrder []string

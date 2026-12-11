@@ -120,6 +120,9 @@ func (s *Smart) routeWithBusinessExploration(ctx context.Context, m *C.Metadata,
 		if phase == "doubt" {
 			s.routeTable.FinishDoubtTrial(key, domain, decision.doubt.Generation, decision.doubtTrial)
 		}
+		if phase == "bulk" {
+			s.finishBulkTrial(st, key, domain, best, challenger.Name())
+		}
 	}
 	return s.dialReservedOrFallback(ctx, m, key, domain, healthy, challenger, best, true, release)
 }
@@ -821,6 +824,9 @@ func (s *Smart) wrapTCPConnWithExploration(c C.Conn, proxy C.Proxy, metadata *C.
 					s.routeTable.UpdateSpeed(key, domain, proxy.Name(), float64(speed))
 				}
 				log.Debugln("[SmartTrace] close-speed root=%s bucket=%s proxy=%s speed=%dB/s", key, domain, proxy.Name(), speed)
+			}
+			if info.DownloadTotal.Load() >= smart.BulkTransferBytes {
+				s.routeTable.NoteBulkTransfer(key, domain)
 			}
 
 			if trackerConn, ok := tracker.(net.Conn); ok {

@@ -54,6 +54,64 @@ func TestBusinessExplorationChoosesFastestEligibleUntriedURLTest(t *testing.T) {
 	}
 }
 
+// A bulk bucket spends one speed trial per measured Best on the best-ranked
+// node without a speed sample; only a promotion earns the next trial.
+func TestBusinessExplorationBulkSpeedChain(t *testing.T) {
+	s := businessExplorationTestSmart()
+	defer s.raceCoordinator.Close()
+	const key, domain = "example.com", "img.example.com"
+	rt := s.routeTable
+	rt.SetBestProxyAndTCPProbed(key, domain, "a")
+	rt.UpdateTTFB(key, domain, "a", 200)
+	rt.UpdateSpeed(key, domain, "a", 1024*1024)
+	rt.UpdateTTFB(key, domain, "measured", 100)
+	rt.UpdateSpeed(key, domain, "measured", 512*1024)
+	rt.UpdateTTFB(key, domain, "b", 150)
+	rt.UpdateTTFB(key, domain, "d", 300)
+	s.explorationRoutes = map[explorationRouteKey]*businessExplorationState{
+		{key, domain}: {tried: map[string]bool{}, inflight: map[string]int{}, tls: true},
+	}
+	ps := []C.Proxy{&stubProxy{name: "a", delay: 20}, &stubProxy{name: "measured", delay: 20},
+		&stubProxy{name: "b", delay: 30}, &stubProxy{name: "d", delay: 25}}
+	plan := func() explorationDecision {
+		d := s.planBusinessExploration(key, domain, ps)
+		if d.challenger != nil {
+			s.explorationRelease(d.state, d.challenger.Name())()
+		}
+		return d
+	}
+	if d := plan(); d.challenger != nil {
+		t.Fatalf("speed trial before the bucket saw a bulk transfer: %s", d.challenger.Name())
+	}
+	rt.NoteBulkTransfer(key, domain)
+	if d := plan(); d.challenger == nil || d.challenger.Name() != "b" || d.phase != "bulk" {
+		t.Fatalf("got %+v, want a bulk trial on b", d.challenger)
+	}
+	if d := plan(); d.challenger != nil {
+		t.Fatalf("second trial while the first is running: %s", d.challenger.Name())
+	}
+	st := s.explorationRoutes[explorationRouteKey{key, domain}]
+	// b lost narrowly: about 0.1 incumbent connections of loss, the chain goes on.
+	rt.UpdateSpeed(key, domain, "b", 900*1024)
+	s.finishBulkTrial(st, key, domain, "a", "b")
+	if d := plan(); d.challenger == nil || d.challenger.Name() != "d" {
+		t.Fatalf("cheap loss ended the chain: %+v", d.challenger)
+	}
+	// d lost badly: the loss exceeds the budget, the chain stops.
+	rt.UpdateSpeed(key, domain, "d", 100*1024)
+	s.finishBulkTrial(st, key, domain, "a", "d")
+	rt.UpdateTTFB(key, domain, "e", 250)
+	ps = append(ps, &stubProxy{name: "e", delay: 25})
+	if d := plan(); d.challenger != nil {
+		t.Fatalf("chain continued past its budget: %s", d.challenger.Name())
+	}
+	// A new Best starts a new chain.
+	rt.SetBestProxyAndTCPProbed(key, domain, "b")
+	if d := plan(); d.challenger == nil || d.challenger.Name() != "e" {
+		t.Fatalf("new Best did not start a new chain: %+v", d.challenger)
+	}
+}
+
 func TestBusinessExplorationEarlyTwoDistinctTrialsWithoutExtraDials(t *testing.T) {
 	s := businessExplorationTestSmart()
 	defer s.raceCoordinator.Close()
